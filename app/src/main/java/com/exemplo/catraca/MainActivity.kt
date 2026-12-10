@@ -2,12 +2,18 @@ package com.exemplo.catraca
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.RectF
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -16,20 +22,41 @@ import androidx.camera.view.CameraController
 import androidx.camera.view.LifecycleCameraController
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        const val MODEL_FILE = "facenet_int_quantized.tflite"
+        const val THRESHOLD = 0.70f
+        const val SAMPLES = 5
+        const val COLOR_NEUTRAL = "#99000000"
+        const val COLOR_GREEN = "#CC1B7F3B"
+        const val COLOR_RED = "#CCB3261E"
+        const val COLOR_BLUE = "#CC1F4E9E"
+    }
 
     private lateinit var previewView: PreviewView
     private lateinit var overlay: FaceOverlayView
     private lateinit var statusText: TextView
     private lateinit var detector: FaceDetector
     private lateinit var cameraController: LifecycleCameraController
+    private lateinit var store: FaceStore
+    private var embedder: FaceEmbedder? = null
+
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val modelExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+
+    @Volatile private var busy = false
+    private var lastRun = 0L
+    private var registeringName: String? = null
+    private val samples = mutableListOf<FloatArray>()
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -48,6 +75,10 @@ class MainActivity : AppCompatActivity() {
         previewView = findViewById(R.id.previewView)
         overlay = findViewById(R.id.overlay)
         statusText = findViewById(R.id.statusText)
+        store = FaceStore(this)
+
+        findViewById<Button>(R.id.btnRegister).setOnClickListener { askName() }
+        findViewById<Button>(R.id.btnClear).setOnClickListener { confirmClear() }
 
         val hasPermission = ContextCompat.checkSelfPermission(
             this, Manifest.permission.CAMERA
@@ -61,6 +92,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCamera() {
+        try {
+            embedder = FaceEmbedder(this, MODEL_FILE)
+        } catch (e: Exception) {
+            showStatus("Modelo nao encontrado: $MODEL_FILE", COLOR_RED)
+        }
+
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setMinFaceSize(0.15f)
@@ -68,14 +105,12 @@ class MainActivity : AppCompatActivity() {
         detector = FaceDetection.getClient(options)
 
         cameraController = LifecycleCameraController(this)
-
         val hasFront = packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_FRONT)
         cameraController.cameraSelector = if (hasFront) {
             CameraSelector.DEFAULT_FRONT_CAMERA
         } else {
             CameraSelector.DEFAULT_BACK_CAMERA
         }
-
         cameraController.setEnabledUseCases(CameraController.IMAGE_ANALYSIS)
 
         cameraController.setImageAnalysisAnalyzer(
@@ -87,11 +122,7 @@ class MainActivity : AppCompatActivity() {
             ) { result ->
                 val faces = result?.getValue(detector).orEmpty()
                 overlay.setBoxes(faces.map { RectF(it.boundingBox) })
-                statusText.text = when (faces.size) {
-                    0 -> "Procurando rostos..."
-                    1 -> "1 rosto detectado"
-                    else -> "${faces.size} rostos detectados"
-                }
+                onFaces(faces)
             }
         )
 
@@ -99,9 +130,148 @@ class MainActivity : AppCompatActivity() {
         previewView.controller = cameraController
     }
 
+    private fun onFaces(faces: List<Face>) {
+        val model = embedder ?: return
+
+        if (faces.isEmpty()) {
+            if (!busy && registeringName == null) {
+                showStatus("Procurando rostos...", COLOR_NEUTRAL)
+            }
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        if (busy || now - lastRun < 400) return
+
+        val box = faces.maxByOrNull { it.boundingBox.width() }!!.boundingBox
+        if (box.width() < 150) {
+            showStatus("Aproxime-se da camera", COLOR_NEUTRAL)
+            return
+        }
+
+        val crop = cropFace(RectF(box)) ?: return
+        busy = true
+        lastRun = now
+
+        modelExecutor.execute {
+            val vec = try {
+                model.embed(crop)
+            } catch (e: Exception) {
+                null
+            }
+            runOnUiThread {
+                busy = false
+                if (vec != null) {
+                    handleEmbedding(vec)
+                } else {
+                    showStatus("Erro ao ler o rosto", COLOR_RED)
+                }
+            }
+        }
+    }
+
+    private fun cropFace(box: RectF): Bitmap? {
+        val bmp = previewView.bitmap ?: return null
+        val sx = bmp.width.toFloat() / previewView.width
+        val sy = bmp.height.toFloat() / previewView.height
+        val padX = box.width() * 0.1f
+        val padY = box.height() * 0.1f
+
+        val left = ((box.left - padX) * sx).toInt().coerceAtLeast(0)
+        val top = ((box.top - padY) * sy).toInt().coerceAtLeast(0)
+        val right = ((box.right + padX) * sx).toInt().coerceAtMost(bmp.width)
+        val bottom = ((box.bottom + padY) * sy).toInt().coerceAtMost(bmp.height)
+
+        val w = right - left
+        val h = bottom - top
+        if (w < 20 || h < 20) return null
+        return Bitmap.createBitmap(bmp, left, top, w, h)
+    }
+
+    private fun handleEmbedding(vec: FloatArray) {
+        val name = registeringName
+        if (name != null) {
+            samples.add(vec)
+            showStatus("Cadastrando $name... ${samples.size}/$SAMPLES", COLOR_BLUE)
+            if (samples.size >= SAMPLES) {
+                val sum = FloatArray(vec.size)
+                for (s in samples) {
+                    for (i in sum.indices) sum[i] += s[i]
+                }
+                store.save(name, FaceEmbedder.normalize(sum))
+                registeringName = null
+                samples.clear()
+                showStatus("Cadastrado: $name", COLOR_GREEN)
+            }
+            return
+        }
+
+        val known = store.all()
+        if (known.isEmpty()) {
+            showStatus("Nenhuma pessoa cadastrada", COLOR_NEUTRAL)
+            return
+        }
+
+        var bestName = ""
+        var bestScore = -1f
+        for ((n, v) in known) {
+            val s = FaceEmbedder.similarity(vec, v)
+            if (s > bestScore) {
+                bestScore = s
+                bestName = n
+            }
+        }
+        val score = String.format(Locale.US, "%.2f", bestScore)
+        if (bestScore >= THRESHOLD) {
+            showStatus("LIBERADO: $bestName ($score)", COLOR_GREEN)
+        } else {
+            showStatus("Nao reconhecido ($score)", COLOR_RED)
+        }
+    }
+
+    private fun askName() {
+        if (embedder == null) {
+            Toast.makeText(this, "Modelo nao carregado", Toast.LENGTH_LONG).show()
+            return
+        }
+        val input = EditText(this)
+        input.hint = "Nome"
+        AlertDialog.Builder(this)
+            .setTitle("Nome da pessoa")
+            .setView(input)
+            .setPositiveButton("Cadastrar") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isNotEmpty()) {
+                    samples.clear()
+                    registeringName = name
+                    showStatus("Olhe para a camera, $name...", COLOR_BLUE)
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun confirmClear() {
+        AlertDialog.Builder(this)
+            .setTitle("Apagar todos os cadastros?")
+            .setPositiveButton("Apagar") { _, _ ->
+                store.clear()
+                showStatus("Cadastros apagados", COLOR_NEUTRAL)
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun showStatus(text: String, color: String) {
+        statusText.text = text
+        statusText.setBackgroundColor(Color.parseColor(color))
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         analysisExecutor.shutdown()
+        modelExecutor.shutdown()
+        embedder?.close()
         if (::detector.isInitialized) {
             detector.close()
         }
