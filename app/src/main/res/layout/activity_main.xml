@@ -9,4 +9,21 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <com.exemplo.catraca.FaceOverlayView
+        android:id="@+id/overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <TextView
+        android:id="@+id/statusText"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_margin="16dp"
+        android:background="#99000000"
+        android:padding="12dp"
+        android:text="Procurando rostos..."
+        android:textColor="#FFFFFF"
+        android:textSize="22sp" />
+
 </FrameLayout>
