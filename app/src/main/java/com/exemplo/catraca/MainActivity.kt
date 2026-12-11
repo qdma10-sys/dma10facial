@@ -11,6 +11,7 @@ import android.text.InputType
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -54,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraController: LifecycleCameraController
     private lateinit var store: FaceStore
     private lateinit var log: AccessLog
+    private lateinit var sync: CloudSync
     private var embedder: FaceEmbedder? = null
 
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -88,6 +90,8 @@ class MainActivity : AppCompatActivity() {
         store = FaceStore(this)
         log = AccessLog(this)
         log.purge(RETENTION_DAYS)
+        sync = CloudSync(this, store)
+        sync.start()
 
         findViewById<Button>(R.id.btnAdmin).setOnClickListener { askPin() }
 
@@ -226,7 +230,9 @@ class MainActivity : AppCompatActivity() {
                 for (s in samples) {
                     for (i in sum.indices) sum[i] += s[i]
                 }
-                store.save(name, FaceEmbedder.normalize(sum))
+                val finalVec = FaceEmbedder.normalize(sum)
+                store.save(name, finalVec)
+                sync.uploadPerson(name, finalVec)
                 registeringName = null
                 samples.clear()
                 showStatus("Cadastrado: $name", COLOR_GREEN)
@@ -278,6 +284,7 @@ class MainActivity : AppCompatActivity() {
         val last = lastLogAt[key]
         if (last == null || now - last > 10_000L) {
             log.add(name, event)
+            sync.uploadLog(name, event)
             lastLogAt[key] = now
         }
     }
@@ -307,21 +314,62 @@ class MainActivity : AppCompatActivity() {
             "Cadastrar pessoa",
             "Pessoas cadastradas",
             "Historico de acessos",
+            "Conectar ao painel",
             "Trocar senha",
             "Apagar todos os cadastros"
         )
         AlertDialog.Builder(this)
-            .setTitle("Administrar")
+            .setTitle("Administrar - ${sync.statusText}")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> askName()
                     1 -> showPeople()
                     2 -> showLog()
-                    3 -> changePin()
-                    4 -> confirmClear()
+                    3 -> connectDialog()
+                    4 -> changePin()
+                    5 -> confirmClear()
                 }
             }
             .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    private fun connectDialog() {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(48, 16, 48, 0)
+
+        val email = EditText(this)
+        email.hint = "E-mail do tablet"
+        email.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+        email.setText(sync.savedEmail)
+
+        val pass = EditText(this)
+        pass.hint = "Senha do tablet"
+        pass.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+
+        val tablet = EditText(this)
+        tablet.hint = "Nome deste tablet (ex: Entrada)"
+
+        box.addView(email)
+        box.addView(pass)
+        box.addView(tablet)
+
+        AlertDialog.Builder(this)
+            .setTitle("Conectar ao painel")
+            .setView(box)
+            .setPositiveButton("Conectar") { _, _ ->
+                val e = email.text.toString().trim()
+                val p = pass.text.toString()
+                val t = tablet.text.toString().trim().ifEmpty { "Tablet" }
+                if (e.isEmpty() || p.isEmpty()) {
+                    Toast.makeText(this, "Preencha e-mail e senha", Toast.LENGTH_LONG).show()
+                } else {
+                    sync.saveCredentials(e, p, t)
+                    Toast.makeText(this, "Conectando...", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Cancelar", null)
             .show()
     }
 
@@ -353,6 +401,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun registerFor(name: String) {
+        if (sync.configured && !sync.ready) {
+            Toast.makeText(
+                this,
+                "Sem conexao com o painel. Aguarde conectar e tente de novo.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         samples.clear()
         registeringName = name
         showStatus("Olhe para a camera, $name...", COLOR_BLUE)
@@ -388,10 +444,17 @@ class MainActivity : AppCompatActivity() {
                 when (which) {
                     0 -> {
                         store.setBlocked(name, !blocked)
+                        sync.setBlocked(name, !blocked)
                         val msg = if (blocked) "$name desbloqueado" else "$name bloqueado"
                         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     }
-                    1 -> renamePerson(name)
+                    1 -> {
+                        if (sync.configured) {
+                            Toast.makeText(this, "Renomear: use o painel na internet", Toast.LENGTH_LONG).show()
+                        } else {
+                            renamePerson(name)
+                        }
+                    }
                     2 -> {
                         if (embedder == null) {
                             Toast.makeText(this, "Modelo nao carregado", Toast.LENGTH_LONG).show()
@@ -399,7 +462,13 @@ class MainActivity : AppCompatActivity() {
                             registerFor(name)
                         }
                     }
-                    3 -> confirmDelete(name)
+                    3 -> {
+                        if (sync.configured) {
+                            Toast.makeText(this, "Apagar: use o painel na internet", Toast.LENGTH_LONG).show()
+                        } else {
+                            confirmDelete(name)
+                        }
+                    }
                 }
             }
             .setNegativeButton("Voltar", null)
@@ -474,6 +543,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmClear() {
+        if (sync.configured) {
+            Toast.makeText(this, "Apagar todos: use o painel na internet", Toast.LENGTH_LONG).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle("Apagar TODOS os cadastros?")
             .setPositiveButton("Apagar") { _, _ ->
@@ -491,6 +564,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        sync.stop()
         analysisExecutor.shutdown()
         modelExecutor.shutdown()
         embedder?.close()
