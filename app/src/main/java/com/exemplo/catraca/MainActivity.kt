@@ -36,6 +36,7 @@ class MainActivity : AppCompatActivity() {
         const val MODEL_FILE = "facenet_int_quantized.tflite"
         const val THRESHOLD = 0.70f
         const val SAMPLES = 5
+        const val BLINK_WINDOW_MS = 4000L
         const val COLOR_NEUTRAL = "#99000000"
         const val COLOR_GREEN = "#CC1B7F3B"
         const val COLOR_RED = "#CCB3261E"
@@ -57,6 +58,9 @@ class MainActivity : AppCompatActivity() {
     private var lastRun = 0L
     private var registeringName: String? = null
     private val samples = mutableListOf<FloatArray>()
+
+    private var eyesClosed = false
+    private var blinkAt = 0L
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -95,11 +99,12 @@ class MainActivity : AppCompatActivity() {
         try {
             embedder = FaceEmbedder(this, MODEL_FILE)
         } catch (e: Exception) {
-            showStatus("Modelo nao encontrado: $MODEL_FILE", COLOR_RED)
+            showStatus("Erro: ${e.javaClass.simpleName} ${e.message}", COLOR_RED)
         }
 
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
             .setMinFaceSize(0.15f)
             .build()
         detector = FaceDetection.getClient(options)
@@ -130,20 +135,36 @@ class MainActivity : AppCompatActivity() {
         previewView.controller = cameraController
     }
 
+    private fun trackBlink(face: Face) {
+        val l = face.leftEyeOpenProbability
+        val r = face.rightEyeOpenProbability
+        if (l == null || r == null) return
+        if (l < 0.3f && r < 0.3f) {
+            eyesClosed = true
+        } else if (l > 0.6f && r > 0.6f && eyesClosed) {
+            eyesClosed = false
+            blinkAt = SystemClock.elapsedRealtime()
+        }
+    }
+
     private fun onFaces(faces: List<Face>) {
         val model = embedder ?: return
 
         if (faces.isEmpty()) {
+            eyesClosed = false
             if (!busy && registeringName == null) {
                 showStatus("Procurando rostos...", COLOR_NEUTRAL)
             }
             return
         }
 
+        val biggest = faces.maxByOrNull { it.boundingBox.width() }!!
+        trackBlink(biggest)
+
         val now = SystemClock.elapsedRealtime()
         if (busy || now - lastRun < 400) return
 
-        val box = faces.maxByOrNull { it.boundingBox.width() }!!.boundingBox
+        val box = biggest.boundingBox
         if (box.width() < 150) {
             showStatus("Aproxime-se da camera", COLOR_NEUTRAL)
             return
@@ -222,10 +243,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val score = String.format(Locale.US, "%.2f", bestScore)
-        if (bestScore >= THRESHOLD) {
-            showStatus("LIBERADO: $bestName ($score)", COLOR_GREEN)
-        } else {
+
+        if (bestScore < THRESHOLD) {
             showStatus("Nao reconhecido ($score)", COLOR_RED)
+            return
+        }
+
+        val blinkedRecently = SystemClock.elapsedRealtime() - blinkAt <= BLINK_WINDOW_MS
+        if (blinkedRecently) {
+            showStatus("LIBERADO: $bestName ($score)", COLOR_GREEN)
+            blinkAt = 0L
+        } else {
+            showStatus("$bestName: pisque os olhos ($score)", COLOR_BLUE)
         }
     }
 
