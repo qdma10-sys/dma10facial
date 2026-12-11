@@ -8,7 +8,7 @@ android {
     compileSdk 35
 
     defaultConfig {
-        applicationId "com.exemplo.catraca"
+        applicationId "br.com.dma10.catraca"
         minSdk 26
         targetSdk 34
         versionCode 1
