@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "504014427512",
+    "project_id": "dma10facial-18344",
+    "storage_bucket": "dma10facial-18344.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:504014427512:android:fa29c3eac2f594cabe248d",
+        "android_client_info": {
+          "package_name": "br.com.dma10.catraca"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAnQEjBQpjxOzgfxyspK8c8ka0Yz5yAMrc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
