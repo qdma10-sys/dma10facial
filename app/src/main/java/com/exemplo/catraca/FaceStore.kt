@@ -71,6 +71,17 @@ class FaceStore(context: Context) {
         prefs.edit().putStringSet("blocked", set).apply()
     }
 
+    fun replaceAll(people: Map<String, FloatArray>, blocked: Set<String>) {
+        val json = JSONObject()
+        for ((name, vec) in people) {
+            json.put(name, JSONArray(vec.toList()))
+        }
+        prefs.edit()
+            .putString("data", json.toString())
+            .putStringSet("blocked", HashSet(blocked))
+            .apply()
+    }
+
     fun clear() {
         prefs.edit().remove("data").remove("blocked").apply()
     }
