@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.RectF
 import android.os.Bundle
 import android.os.SystemClock
+import android.text.InputType
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
@@ -26,6 +27,8 @@ import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -37,6 +40,7 @@ class MainActivity : AppCompatActivity() {
         const val THRESHOLD = 0.70f
         const val SAMPLES = 5
         const val BLINK_WINDOW_MS = 4000L
+        const val RETENTION_DAYS = 90
         const val COLOR_NEUTRAL = "#99000000"
         const val COLOR_GREEN = "#CC1B7F3B"
         const val COLOR_RED = "#CCB3261E"
@@ -49,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var detector: FaceDetector
     private lateinit var cameraController: LifecycleCameraController
     private lateinit var store: FaceStore
+    private lateinit var log: AccessLog
     private var embedder: FaceEmbedder? = null
 
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -61,6 +66,7 @@ class MainActivity : AppCompatActivity() {
 
     private var eyesClosed = false
     private var blinkAt = 0L
+    private val lastLogAt = HashMap<String, Long>()
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -80,9 +86,10 @@ class MainActivity : AppCompatActivity() {
         overlay = findViewById(R.id.overlay)
         statusText = findViewById(R.id.statusText)
         store = FaceStore(this)
+        log = AccessLog(this)
+        log.purge(RETENTION_DAYS)
 
-        findViewById<Button>(R.id.btnRegister).setOnClickListener { askName() }
-        findViewById<Button>(R.id.btnClear).setOnClickListener { confirmClear() }
+        findViewById<Button>(R.id.btnAdmin).setOnClickListener { askPin() }
 
         val hasPermission = ContextCompat.checkSelfPermission(
             this, Manifest.permission.CAMERA
@@ -249,13 +256,73 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (store.isBlocked(bestName)) {
+            logOnce(bestName, "BLOQUEADO")
+            showStatus("ACESSO BLOQUEADO: $bestName", COLOR_RED)
+            return
+        }
+
         val blinkedRecently = SystemClock.elapsedRealtime() - blinkAt <= BLINK_WINDOW_MS
         if (blinkedRecently) {
+            logOnce(bestName, "LIBERADO")
             showStatus("LIBERADO: $bestName ($score)", COLOR_GREEN)
             blinkAt = 0L
         } else {
             showStatus("$bestName: pisque os olhos ($score)", COLOR_BLUE)
         }
+    }
+
+    private fun logOnce(name: String, event: String) {
+        val key = "$name|$event"
+        val now = SystemClock.elapsedRealtime()
+        val last = lastLogAt[key]
+        if (last == null || now - last > 10_000L) {
+            log.add(name, event)
+            lastLogAt[key] = now
+        }
+    }
+
+    // ----- Administracao -----
+
+    private fun askPin() {
+        val input = EditText(this)
+        input.hint = "Senha"
+        input.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        AlertDialog.Builder(this)
+            .setTitle("Senha do administrador")
+            .setView(input)
+            .setPositiveButton("Entrar") { _, _ ->
+                if (input.text.toString() == store.pin()) {
+                    showAdminMenu()
+                } else {
+                    Toast.makeText(this, "Senha incorreta", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun showAdminMenu() {
+        val items = arrayOf(
+            "Cadastrar pessoa",
+            "Pessoas cadastradas",
+            "Historico de acessos",
+            "Trocar senha",
+            "Apagar todos os cadastros"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Administrar")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> askName()
+                    1 -> showPeople()
+                    2 -> showLog()
+                    3 -> changePin()
+                    4 -> confirmClear()
+                }
+            }
+            .setNegativeButton("Fechar", null)
+            .show()
     }
 
     private fun askName() {
@@ -270,10 +337,136 @@ class MainActivity : AppCompatActivity() {
             .setView(input)
             .setPositiveButton("Cadastrar") { _, _ ->
                 val name = input.text.toString().trim()
-                if (name.isNotEmpty()) {
-                    samples.clear()
-                    registeringName = name
-                    showStatus("Olhe para a camera, $name...", COLOR_BLUE)
+                if (name.isEmpty()) return@setPositiveButton
+                if (store.exists(name)) {
+                    Toast.makeText(
+                        this,
+                        "Ja existe. Use Pessoas cadastradas > Recadastrar rosto",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    registerFor(name)
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun registerFor(name: String) {
+        samples.clear()
+        registeringName = name
+        showStatus("Olhe para a camera, $name...", COLOR_BLUE)
+    }
+
+    private fun showPeople() {
+        val names = store.names()
+        if (names.isEmpty()) {
+            Toast.makeText(this, "Nenhuma pessoa cadastrada", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = names.map {
+            if (store.isBlocked(it)) "$it  (bloqueado)" else it
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Pessoas cadastradas (${names.size})")
+            .setItems(labels) { _, which -> personMenu(names[which]) }
+            .setNegativeButton("Voltar", null)
+            .show()
+    }
+
+    private fun personMenu(name: String) {
+        val blocked = store.isBlocked(name)
+        val items = arrayOf(
+            if (blocked) "Desbloquear" else "Bloquear",
+            "Renomear",
+            "Recadastrar rosto",
+            "Apagar"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(name)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        store.setBlocked(name, !blocked)
+                        val msg = if (blocked) "$name desbloqueado" else "$name bloqueado"
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                    1 -> renamePerson(name)
+                    2 -> {
+                        if (embedder == null) {
+                            Toast.makeText(this, "Modelo nao carregado", Toast.LENGTH_LONG).show()
+                        } else {
+                            registerFor(name)
+                        }
+                    }
+                    3 -> confirmDelete(name)
+                }
+            }
+            .setNegativeButton("Voltar", null)
+            .show()
+    }
+
+    private fun renamePerson(oldName: String) {
+        val input = EditText(this)
+        input.setText(oldName)
+        AlertDialog.Builder(this)
+            .setTitle("Novo nome")
+            .setView(input)
+            .setPositiveButton("Salvar") { _, _ ->
+                val newName = input.text.toString().trim()
+                if (newName.isEmpty() || newName == oldName) return@setPositiveButton
+                if (store.rename(oldName, newName)) {
+                    Toast.makeText(this, "Renomeado", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Esse nome ja existe", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun confirmDelete(name: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Apagar $name?")
+            .setPositiveButton("Apagar") { _, _ ->
+                store.delete(name)
+                Toast.makeText(this, "$name apagado", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun showLog() {
+        val entries = log.recent(100)
+        val text = if (entries.isEmpty()) {
+            "Nenhum acesso registrado."
+        } else {
+            val fmt = SimpleDateFormat("dd/MM HH:mm", Locale.getDefault())
+            entries.joinToString("\n") {
+                "${fmt.format(Date(it.time))}   ${it.event}   ${it.name}"
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Ultimos acessos")
+            .setMessage(text)
+            .setPositiveButton("Fechar", null)
+            .show()
+    }
+
+    private fun changePin() {
+        val input = EditText(this)
+        input.hint = "Nova senha (minimo 4 numeros)"
+        input.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        AlertDialog.Builder(this)
+            .setTitle("Trocar senha")
+            .setView(input)
+            .setPositiveButton("Salvar") { _, _ ->
+                val p = input.text.toString().trim()
+                if (p.length >= 4) {
+                    store.setPin(p)
+                    Toast.makeText(this, "Senha alterada", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Minimo 4 numeros", Toast.LENGTH_LONG).show()
                 }
             }
             .setNegativeButton("Cancelar", null)
@@ -282,7 +475,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun confirmClear() {
         AlertDialog.Builder(this)
-            .setTitle("Apagar todos os cadastros?")
+            .setTitle("Apagar TODOS os cadastros?")
             .setPositiveButton("Apagar") { _, _ ->
                 store.clear()
                 showStatus("Cadastros apagados", COLOR_NEUTRAL)
