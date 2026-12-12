@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Painel Catraca Facial</title>
+<style>
+  :root {
+    --bg: #f4f6f8; --card: #ffffff; --text: #1b1f24; --muted: #5b6572;
+    --line: #dde2e8; --accent: #2a5bd7; --accent-text: #ffffff;
+    --danger: #b3261e; --ok: #1b7f3b; --warn: #9a5b00;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12161b; --card: #1b2128; --text: #e8ecf1; --muted: #9aa5b1;
+      --line: #2c3540; --accent: #6d95ff; --accent-text: #0d1420;
+      --danger: #ff8a80; --ok: #5ed38a; --warn: #f0b45a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center;
+    justify-content: space-between; padding: 12px 16px; background: var(--card);
+    border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 18px; }
+  header .who { color: var(--muted); font-size: 14px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  main { max-width: 960px; margin: 0 auto; padding: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  .narrow { max-width: 460px; margin: 24px auto; }
+  h2 { margin: 0 0 8px; font-size: 18px; }
+  p { margin: 0 0 12px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  label { display: block; font-size: 14px; color: var(--muted); margin: 8px 0 4px; }
+  input, select, textarea { width: 100%; padding: 10px 12px; font: inherit; color: var(--text);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+  textarea { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+  button { font: inherit; padding: 9px 14px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--card); color: var(--text); cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button.danger { color: var(--danger); }
+  button.small { padding: 6px 10px; font-size: 14px; }
+  .error { color: var(--danger); min-height: 1.4em; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+  .tabs button.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin-bottom: 12px; }
+  .toolbar > div { flex: 1 1 140px; }
+  .toolbar .btns { flex: 0 0 auto; display: flex; gap: 8px; flex-wrap: wrap; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center;
+    padding: 10px 0; border-top: 1px solid var(--line); }
+  .row:first-child { border-top: 0; }
+  .row .name { flex: 1 1 180px; font-weight: 600; word-break: break-word; }
+  .row .meta { flex: 1 1 140px; color: var(--muted); font-size: 14px; }
+  .row .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 13px;
+    border: 1px solid var(--line); }
+  .badge.ok { color: var(--ok); border-color: var(--ok); }
+  .badge.bad { color: var(--danger); border-color: var(--danger); }
+  .log { display: grid; grid-template-columns: 150px 110px 1fr auto; gap: 8px; align-items: center;
+    padding: 8px 0; border-top: 1px solid var(--line); font-size: 15px; }
+  .log:first-child { border-top: 0; }
+  @media (max-width: 560px) { .log { grid-template-columns: 1fr 1fr; } }
+  .hidden { display: none; }
+  footer { text-align: center; color: var(--muted); font-size: 13px; padding: 8px 16px 24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Painel da Catraca</h1>
+  <div class="who" id="who"></div>
+</header>
+<main id="app"></main>
+<footer>Os dados ficam no seu projeto Firebase. Esta pagina nao guarda nenhuma chave.</footer>
+
+<script type="module">
+const SDK = 'https://www.gstatic.com/firebasejs/10.14.1/';
+const CFG_KEY = 'painel_firebase_config';
+const MAX_LOGS = 500;
+
+const $ = (s) => document.querySelector(s);
+
+function el(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') e.className = v;
+    else if (k === 'text') e.textContent = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const kid of kids) if (kid != null) e.append(kid);
+  return e;
+}
+
+function show(node) { $('#app').replaceChildren(node); }
+function setWho(...nodes) { $('#who').replaceChildren(...nodes); }
+
+function parseConfig(text) {
+  const cfg = {};
+  const re = /["']?([A-Za-z]+)["']?\s*:\s*["']([^"']*)["']/g;
+  let m;
+  while ((m = re.exec(text)) !== null) cfg[m[1]] = m[2];
+  if (!cfg.apiKey || !cfg.projectId || !cfg.authDomain) return null;
+  return cfg;
+}
+
+function loadConfig() {
+  try {
+    const raw = localStorage.getItem(CFG_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) { return null; }
+}
+function saveConfig(cfg) { try { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch (e) {} }
+function clearConfig() { try { localStorage.removeItem(CFG_KEY); } catch (e) {} }
+
+function fmtDate(ms) {
+  try { return new Date(ms).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'medium' }); }
+  catch (e) { return String(ms); }
+}
+function ymd(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+}
+
+let fb = null;
+let unsubPeople = null;
+
+function stopListeners() {
+  if (unsubPeople) { unsubPeople(); unsubPeople = null; }
+}
+
+async function initFirebase(cfg) {
+  const [appMod, authMod, fsMod] = await Promise.all([
+    import(SDK + 'firebase-app.js'),
+    import(SDK + 'firebase-auth.js'),
+    import(SDK + 'firebase-firestore.js'),
+  ]);
+  const app = appMod.initializeApp(cfg);
+  fb = { ...authMod, ...fsMod, auth: authMod.getAuth(app), db: fsMod.getFirestore(app) };
+}
+
+function showSetup(msg) {
+  stopListeners();
+  setWho();
+  const ta = el('textarea', {
+    rows: '10', spellcheck: 'false',
+    placeholder: 'apiKey: "...",\nauthDomain: "...",\nprojectId: "...",\n...',
+  });
+  const err = el('p', { class: 'error', text: msg || '' });
+  const btn = el('button', { class: 'primary', text: 'Salvar e continuar' });
+  btn.addEventListener('click', () => {
+    const cfg = parseConfig(ta.value);
+    if (!cfg) {
+      err.textContent = 'Nao consegui ler. Cole o bloco firebaseConfig completo, com apiKey, authDomain e projectId.';
+      return;
+    }
+    saveConfig(cfg);
+    boot(cfg);
+  });
+  show(el('div', { class: 'card narrow' },
+    el('h2', { text: 'Conectar ao seu Firebase' }),
+    el('p', { class: 'muted', text: 'Cole abaixo os dados de conexao do app Web do Firebase (o bloco firebaseConfig). Eles ficam salvos somente neste navegador.' }),
+    ta, err, btn));
+}
+
+function showFatal(message, cfg) {
+  stopListeners();
+  setWho();
+  show(el('div', { class: 'card narrow' },
+    el('h2', { text: 'Nao foi possivel iniciar' }),
+    el('p', { class: 'error', text: message }),
+    el('button', { class: 'primary', text: 'Tentar de novo', onclick: () => boot(cfg) }), ' ',
+    el('button', { text: 'Trocar configuracao', onclick: () => { clearConfig(); showSetup(); } })));
+}
+
+function loginMessage(e) {
+  const c = (e && e.code) || '';
+  if (c.includes('invalid-credential') || c.includes('wrong-password') || c.includes('user-not-found') || c.includes('invalid-email'))
+    return 'E-mail ou senha incorretos.';
+  if (c.includes('too-many-requests')) return 'Muitas tentativas. Espere alguns minutos.';
+  if (c.includes('network')) return 'Sem internet.';
+  if (c.includes('api-key')) return 'Chave de API invalida. Confira a configuracao.';
+  return 'Nao foi possivel entrar (' + (c || (e && e.message) || 'erro') + ').';
+}
+
+function showLogin() {
+  stopListeners();
+  setWho(el('button', { class: 'small', text: 'Trocar configuracao', onclick: () => { clearConfig(); showSetup(); } }));
+  const email = el('input', { type: 'email', autocomplete: 'username', placeholder: 'E-mail do administrador' });
+  const pass = el('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Senha' });
+  const err = el('p', { class: 'error' });
+  const go = async () => {
+    err.textContent = '';
+    try { await fb.signInWithEmailAndPassword(fb.auth, email.value.trim(), pass.value); }
+    catch (e) { err.textContent = loginMessage(e); }
+  };
+  pass.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') go(); });
+  show(el('div', { class: 'card narrow' },
+    el('h2', { text: 'Entrar' }),
+    el('label', { text: 'E-mail' }), email,
+    el('label', { text: 'Senha' }), pass,
+    el('p'), err,
+    el('button', { class: 'primary', text: 'Entrar', onclick: go })));
+}
+
+function showPanel(user) {
+  stopListeners();
+  setWho(
+    el('span', { text: user.email || '' }),
+    el('button', { class: 'small', text: 'Sair', onclick: () => fb.signOut(fb.auth) }));
+
+  const peopleBox = el('div');
+  const logsBox = el('div', { class: 'hidden' });
+  const tabP = el('button', { class: 'active', text: 'Pessoas' });
+  const tabL = el('button', { text: 'Historico' });
+  let logsStarted = false;
+
+  tabP.addEventListener('click', () => {
+    tabP.className = 'active'; tabL.className = '';
+    peopleBox.className = ''; logsBox.className = 'hidden';
+  });
+  tabL.addEventListener('click', () => {
+    tabL.className = 'active'; tabP.className = '';
+    logsBox.className = ''; peopleBox.className = 'hidden';
+    if (!logsStarted) { logsStarted = true; logsView.load(); }
+  });
+
+  show(el('div', {}, el('div', { class: 'tabs' }, tabP, tabL), peopleBox, logsBox));
+  buildPeople(peopleBox);
+  const logsView = buildLogs(logsBox);
+}
+
+function buildPeople(box) {
+  const search = el('input', { type: 'search', placeholder: 'Buscar por nome' });
+  const status = el('p', { class: 'muted', text: 'Carregando...' });
+  const list = el('div');
+  box.append(el('div', { class: 'card' },
+    el('h2', { text: 'Pessoas cadastradas' }),
+    el('p', { class: 'muted', text: 'O rosto e cadastrado no tablet. Aqui voce bloqueia, renomeia ou apaga.' }),
+    search, el('p'), status, list));
+
+  let rows = [];
+
+  const draw = () => {
+    const term = search.value.trim().toLowerCase();
+    const shown = rows.filter((r) => r.name.toLowerCase().includes(term));
+    status.textContent = rows.length + ' pessoa(s) cadastrada(s)' + (term ? ' - mostrando ' + shown.length : '');
+    list.replaceChildren(...shown.map((r) => personRow(r, rows)));
+    if (!shown.length) list.append(el('p', { class: 'muted', text: 'Ninguem para mostrar.' }));
+  };
+  search.addEventListener('input', draw);
+
+  unsubPeople = fb.onSnapshot(fb.collection(fb.db, 'people'), (snap) => {
+    rows = snap.docs.map((d) => {
+      const x = d.data();
+      return { id: d.id, name: x.name || d.id, blocked: x.blocked === true, updatedAt: x.updatedAt || 0 };
+    }).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    draw();
+  }, (e) => {
+    status.className = 'error';
+    status.textContent = 'Sem permissao ou sem conexao (' + (e.code || e.message) + '). Confira se voce entrou com o e-mail do administrador.';
+  });
+}
+
+function personRow(r, all) {
+  const ref = () => fb.doc(fb.db, 'people', r.id);
+  const act = async (fn) => {
+    try { await fn(); } catch (e) { alert('Erro: ' + (e.code || e.message)); }
+  };
+  return el('div', { class: 'row' },
+    el('div', { class: 'name', text: r.name }),
+    el('div', { class: 'meta' },
+      el('span', { class: 'badge ' + (r.blocked ? 'bad' : 'ok'), text: r.blocked ? 'Bloqueado' : 'Ativo' }),
+      el('div', { text: r.updatedAt ? 'Atualizado ' + fmtDate(r.updatedAt) : '' })),
+    el('div', { class: 'actions' },
+      el('button', {
+        class: 'small', text: r.blocked ? 'Desbloquear' : 'Bloquear',
+        onclick: () => act(() => fb.updateDoc(ref(), { blocked: !r.blocked })),
+      }),
+      el('button', {
+        class: 'small', text: 'Renomear',
+        onclick: () => {
+          const nn = (prompt('Novo nome para ' + r.name, r.name) || '').trim();
+          if (!nn || nn === r.name) return;
+          if (all.some((o) => o.id !== r.id && o.name.toLowerCase() === nn.toLowerCase())) {
+            alert('Ja existe uma pessoa com esse nome.');
+            return;
+          }
+          act(() => fb.updateDoc(ref(), { name: nn }));
+        },
+      }),
+      el('button', {
+        class: 'small danger', text: 'Apagar',
+        onclick: () => {
+          if (confirm('Apagar ' + r.name + '? O tablet deixa de reconhecer essa pessoa.'))
+            act(() => fb.deleteDoc(ref()));
+        },
+      })));
+}
+
+function buildLogs(box) {
+  const today = new Date();
+  const weekAgo = new Date(Date.now() - 6 * 86400000);
+  const from = el('input', { type: 'date', value: ymd(weekAgo) });
+  const to = el('input', { type: 'date', value: ymd(today) });
+  const who = el('input', { type: 'search', placeholder: 'Nome (opcional)' });
+  const evt = el('select', {},
+    el('option', { value: '', text: 'Todos os eventos' }),
+    el('option', { value: 'LIBERADO', text: 'Liberado' }),
+    el('option', { value: 'BLOQUEADO', text: 'Bloqueado' }));
+  const status = el('p', { class: 'muted' });
+  const list = el('div');
+  const days = el('input', { type: 'number', min: '1', value: '90' });
+
+  let current = [];
+  let fetched = [];
+
+  const draw = () => {
+    const term = who.value.trim().toLowerCase();
+    const ev = evt.value;
+    current = fetched.filter((r) =>
+      (!term || r.name.toLowerCase().includes(term)) && (!ev || r.event === ev));
+    status.className = 'muted';
+    status.textContent = current.length + ' acesso(s)' +
+      (fetched.length >= MAX_LOGS ? ' - mostrando so os ' + MAX_LOGS + ' mais recentes do periodo' : '');
+    list.replaceChildren(...current.map((r) => el('div', { class: 'log' },
+      el('span', { text: fmtDate(r.time) }),
+      el('span', {}, el('span', {
+        class: 'badge ' + (r.event === 'LIBERADO' ? 'ok' : 'bad'), text: r.event })),
+      el('span', { text: r.name }),
+      el('span', { class: 'muted', text: r.tablet }))));
+    if (!current.length) list.append(el('p', { class: 'muted', text: 'Nenhum acesso nesse filtro.' }));
+  };
+
+  const load = async () => {
+    status.className = 'muted';
+    status.textContent = 'Buscando...';
+    try {
+      const start = new Date(from.value + 'T00:00:00').getTime();
+      const end = new Date(to.value + 'T23:59:59.999').getTime();
+      const q = fb.query(fb.collection(fb.db, 'logs'),
+        fb.where('time', '>=', start), fb.where('time', '<=', end),
+        fb.orderBy('time', 'desc'), fb.limit(MAX_LOGS));
+      const snap = await fb.getDocs(q);
+      fetched = snap.docs.map((d) => {
+        const x = d.data();
+        return { time: x.time || 0, name: x.name || '', event: x.event || '', tablet: x.tablet || '' };
+      });
+      draw();
+    } catch (e) {
+      status.className = 'error';
+      status.textContent = 'Erro ao buscar (' + (e.code || e.message) + ').';
+    }
+  };
+
+  const exportCsv = () => {
+    const esc = (s) => '"' + String(s).replace(/"/g, '""') + '"';
+    const lines = ['Data e hora;Evento;Nome;Tablet'];
+    for (const r of current) lines.push([esc(fmtDate(r.time)), esc(r.event), esc(r.name), esc(r.tablet)].join(';'));
+    const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const a = el('a', { href: URL.createObjectURL(blob), download: 'acessos.csv' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+  };
+
+  const purge = async () => {
+    const n = Math.max(1, parseInt(days.value, 10) || 90);
+    if (!confirm('Apagar para sempre todos os acessos com mais de ' + n + ' dias?')) return;
+    const cutoff = Date.now() - n * 86400000;
+    let total = 0;
+    try {
+      for (;;) {
+        const snap = await fb.getDocs(fb.query(fb.collection(fb.db, 'logs'),
+          fb.where('time', '<', cutoff), fb.limit(400)));
+        if (snap.empty) break;
+        const batch = fb.writeBatch(fb.db);
+        snap.docs.forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+        total += snap.size;
+      }
+      alert(total + ' acesso(s) apagado(s).');
+      load();
+    } catch (e) {
+      alert('Erro: ' + (e.code || e.message));
+    }
+  };
+
+  who.addEventListener('input', draw);
+  evt.addEventListener('change', draw);
+
+  box.append(el('div', { class: 'card' },
+    el('h2', { text: 'Historico de acessos' }),
+    el('div', { class: 'toolbar' },
+      el('div', {}, el('label', { text: 'De' }), from),
+      el('div', {}, el('label', { text: 'Ate' }), to),
+      el('div', {}, el('label', { text: 'Pessoa' }), who),
+      el('div', {}, el('label', { text: 'Evento' }), evt),
+      el('div', { class: 'btns' },
+        el('button', { class: 'primary', text: 'Buscar', onclick: load }),
+        el('button', { text: 'Baixar CSV', onclick: exportCsv }))),
+    status, list),
+    el('div', { class: 'card' },
+      el('h2', { text: 'Limpar acessos antigos' }),
+      el('p', { class: 'muted', text: 'Apaga do banco os acessos mais antigos que o numero de dias escolhido.' }),
+      el('div', { class: 'toolbar' },
+        el('div', {}, el('label', { text: 'Dias a manter' }), days),
+        el('div', { class: 'btns' }, el('button', { class: 'danger', text: 'Apagar antigos', onclick: purge })))));
+
+  return { load };
+}
+
+async function boot(cfg) {
+  stopListeners();
+  setWho();
+  show(el('div', { class: 'card narrow' }, el('p', { class: 'muted', text: 'Conectando...' })));
+  try {
+    await initFirebase(cfg);
+  } catch (e) {
+    showFatal('Nao consegui carregar o Firebase. Verifique a internet.', cfg);
+    return;
+  }
+  fb.onAuthStateChanged(fb.auth, (user) => { if (user) showPanel(user); else showLogin(); });
+}
+
+const saved = loadConfig();
+if (saved) boot(saved); else showSetup();
+</script>
+</body>
+</html>
