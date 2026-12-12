@@ -4,11 +4,13 @@ import { signInWithEmailAndPassword, signInWithPopup } from 'firebase/auth';
 import {
   CheckCircle2,
   Download,
+  ImagePlus,
   LogIn,
   Search,
   Settings,
   ShieldAlert,
   Trash2,
+  UserPlus,
 } from 'lucide-react';
 import {
   activeFirebaseConfig,
@@ -23,9 +25,14 @@ import {
   deletePersonCloud,
   fetchLogsCloud,
   purgeOldLogsCloud,
-  renamePersonCloud,
   setPersonBlockedCloud,
+  updatePersonDetailsCloud,
+  upsertPersonCloud,
 } from '../services/cloudSync';
+import {
+  captureCompressedPhoto,
+  detectFacesFromMedia,
+} from '../services/faceEngine';
 import type { CloudLogEntry, CloudPerson } from '../types';
 import { Modal } from './Modal';
 
@@ -69,9 +76,22 @@ export function PanelView({
   // People state
   const [searchPeople, setSearchPeople] = useState('');
   const [actionError, setActionError] = useState('');
-  const [renameTarget, setRenameTarget] = useState<CloudPerson | null>(null);
-  const [renameValue, setRenameValue] = useState('');
-  const [renameErr, setRenameErr] = useState('');
+
+  // Create person modal state
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newCardNumber, setNewCardNumber] = useState('');
+  const [newPhotoUrl, setNewPhotoUrl] = useState<string | undefined>(undefined);
+  const [newEmbedding, setNewEmbedding] = useState<number[]>([]);
+  const [photoStatus, setPhotoStatus] = useState('');
+  const [createErr, setCreateErr] = useState('');
+  const [creating, setCreating] = useState(false);
+
+  // Edit person modal state
+  const [editTarget, setEditTarget] = useState<CloudPerson | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editCard, setEditCard] = useState('');
+  const [editErr, setEditErr] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<CloudPerson | null>(null);
 
   // Logs state
@@ -161,7 +181,11 @@ export function PanelView({
   const filteredPeople = useMemo(() => {
     const term = searchPeople.trim().toLowerCase();
     if (!term) return cloudPeople;
-    return cloudPeople.filter((p) => p.name.toLowerCase().includes(term));
+    return cloudPeople.filter(
+      (p) =>
+        p.name.toLowerCase().includes(term) ||
+        p.cardNumber.toLowerCase().includes(term)
+    );
   }, [cloudPeople, searchPeople]);
 
   const filteredLogs = useMemo(() => {
@@ -173,6 +197,89 @@ export function PanelView({
     );
   }, [fetchedLogs, filterName, filterEvent]);
 
+  const handleAdminPhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setPhotoStatus('Processando foto...');
+    const img = new Image();
+    img.src = URL.createObjectURL(file);
+    img.onload = async () => {
+      try {
+        const compressed = captureCompressedPhoto(img, false, 240);
+        setNewPhotoUrl(compressed);
+        const faces = await detectFacesFromMedia(img);
+        if (faces.length > 0) {
+          const biggest = faces.reduce((prev, curr) =>
+            curr.box.width > prev.box.width ? curr : prev
+          );
+          setNewEmbedding(biggest.descriptor);
+          setPhotoStatus('Rosto detectado na foto e biometria extraida.');
+        } else {
+          setNewEmbedding([]);
+          setPhotoStatus(
+            'Foto salva sem biometria automatica (sera capturada no 1º acesso).'
+          );
+        }
+      } catch {
+        setNewEmbedding([]);
+        setPhotoStatus('Foto carregada (biometria sera capturada no 1º acesso).');
+      } finally {
+        URL.revokeObjectURL(img.src);
+      }
+    };
+  };
+
+  const handleCreatePerson = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const cleanName = newName.trim();
+    const cleanCard = newCardNumber.trim();
+    if (!cleanName) {
+      setCreateErr('Informe o nome completo.');
+      return;
+    }
+    if (!cleanCard) {
+      setCreateErr('Informe o numero da carteirinha.');
+      return;
+    }
+    if (
+      cloudPeople.some(
+        (p) => p.cardNumber.trim().toLowerCase() === cleanCard.toLowerCase()
+      )
+    ) {
+      setCreateErr('Ja existe uma pessoa cadastrada com essa carteirinha.');
+      return;
+    }
+
+    setCreateErr('');
+    setCreating(true);
+    try {
+      await upsertPersonCloud(
+        user,
+        cleanName,
+        newEmbedding,
+        false,
+        undefined,
+        cleanCard,
+        newPhotoUrl
+      );
+      setCreateOpen(false);
+      setNewName('');
+      setNewCardNumber('');
+      setNewPhotoUrl(undefined);
+      setNewEmbedding([]);
+      setPhotoStatus('');
+    } catch (err) {
+      setCreateErr(
+        err instanceof Error ? err.message : 'Erro ao cadastrar pessoa.'
+      );
+    } finally {
+      setCreating(false);
+    }
+  };
+
   const handleToggleBlock = async (person: CloudPerson) => {
     setActionError('');
     try {
@@ -182,29 +289,34 @@ export function PanelView({
     }
   };
 
-  const handleRenameConfirm = async (e: React.FormEvent) => {
+  const handleEditConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!renameTarget) return;
-    const trimmed = renameValue.trim();
-    if (!trimmed || trimmed === renameTarget.name) {
-      setRenameTarget(null);
+    if (!editTarget) return;
+    const trimmedName = editName.trim();
+    const trimmedCard = editCard.trim();
+    if (!trimmedName) {
+      setEditErr('Informe o nome.');
+      return;
+    }
+    if (!trimmedCard) {
+      setEditErr('Informe a carteirinha.');
       return;
     }
     if (
       cloudPeople.some(
         (p) =>
-          p.id !== renameTarget.id &&
-          p.name.toLowerCase() === trimmed.toLowerCase()
+          p.id !== editTarget.id &&
+          p.cardNumber.trim().toLowerCase() === trimmedCard.toLowerCase()
       )
     ) {
-      setRenameErr('Ja existe uma pessoa com esse nome.');
+      setEditErr('Ja existe outra pessoa com essa carteirinha.');
       return;
     }
     try {
-      await renamePersonCloud(renameTarget.id, trimmed);
-      setRenameTarget(null);
+      await updatePersonDetailsCloud(editTarget.id, trimmedName, trimmedCard);
+      setEditTarget(null);
     } catch (err) {
-      setRenameErr(err instanceof Error ? err.message : 'Erro ao renomear.');
+      setEditErr(err instanceof Error ? err.message : 'Erro ao atualizar.');
     }
   };
 
@@ -446,14 +558,32 @@ export function PanelView({
       {/* People Tab */}
       {tab === 'people' && (
         <section className="bg-slate-900 border border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
-          <div className="space-y-1">
-            <h2 className="text-lg font-semibold text-slate-100">
-              Pessoas cadastradas
-            </h2>
-            <p className="text-sm text-slate-400">
-              O rosto e cadastrado na aba Catraca. Aqui voce bloqueia, renomeia
-              ou apaga.
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-slate-100">
+                Pessoas cadastradas
+              </h2>
+              <p className="text-sm text-slate-400">
+                Cadastre nome e carteirinha para liberar o Primeiro Acesso na
+                catraca, ou anexe uma foto para testes.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setNewName('');
+                setNewCardNumber('');
+                setNewPhotoUrl(undefined);
+                setNewEmbedding([]);
+                setPhotoStatus('');
+                setCreateErr('');
+                setCreateOpen(true);
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              <UserPlus className="w-4 h-4" />
+              Cadastrar pessoa
+            </button>
           </div>
 
           <div className="relative">
@@ -462,7 +592,7 @@ export function PanelView({
               type="search"
               value={searchPeople}
               onChange={(e) => setSearchPeople(e.target.value)}
-              placeholder="Buscar por nome"
+              placeholder="Buscar por nome ou carteirinha"
               className="w-full pl-10 pr-4 py-2.5 text-sm rounded-lg bg-slate-950 border border-slate-800 text-slate-100 focus:outline-none focus:border-blue-500"
             />
           </div>
@@ -493,31 +623,59 @@ export function PanelView({
                   key={person.id}
                   className="py-3.5 flex flex-wrap items-center justify-between gap-3"
                 >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="font-semibold text-slate-100 truncate">
-                      {person.name}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-                      <span
-                        className={`inline-flex items-center gap-1 font-medium ${
-                          person.blocked ? 'text-red-400' : 'text-emerald-400'
-                        }`}
-                      >
-                        {person.blocked ? (
-                          <ShieldAlert className="w-3.5 h-3.5" />
-                        ) : (
-                          <CheckCircle2 className="w-3.5 h-3.5" />
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    {person.photoDataUrl ? (
+                      <img
+                        src={person.photoDataUrl}
+                        alt={person.name}
+                        className="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-11 h-11 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-sm font-semibold text-slate-300 shrink-0">
+                        {person.name.slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
+
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-semibold text-slate-100 truncate">
+                        {person.name}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                        {person.cardNumber && (
+                          <>
+                            <span className="font-mono-tabular text-slate-300">
+                              Carteirinha {person.cardNumber}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                          </>
                         )}
-                        {person.blocked ? 'Bloqueado' : 'Ativo'}
-                      </span>
-                      {person.updatedAt > 0 && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono-tabular">
-                            Atualizado {fmtDate(person.updatedAt)}
-                          </span>
-                        </>
-                      )}
+                        <span
+                          className={`inline-flex items-center gap-1 font-medium ${
+                            person.blocked ? 'text-red-400' : 'text-emerald-400'
+                          }`}
+                        >
+                          {person.blocked ? (
+                            <ShieldAlert className="w-3.5 h-3.5" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          )}
+                          {person.blocked ? 'Bloqueado' : 'Ativo'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {person.embedding.length > 0
+                            ? 'Biometria cadastrada'
+                            : 'Aguardando 1º acesso'}
+                        </span>
+                        {person.updatedAt > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono-tabular">
+                              Atualizado {fmtDate(person.updatedAt)}
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -532,13 +690,14 @@ export function PanelView({
                     <button
                       type="button"
                       onClick={() => {
-                        setRenameTarget(person);
-                        setRenameValue(person.name);
-                        setRenameErr('');
+                        setEditTarget(person);
+                        setEditName(person.name);
+                        setEditCard(person.cardNumber);
+                        setEditErr('');
                       }}
                       className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:border-blue-500 hover:bg-slate-800 transition-colors whitespace-nowrap"
                     >
-                      Renomear
+                      Editar
                     </button>
                     <button
                       type="button"
@@ -736,29 +895,136 @@ export function PanelView({
         </div>
       )}
 
-      {/* Rename Modal */}
+      {/* Create Person Modal */}
       <Modal
-        open={renameTarget !== null}
-        title={`Renomear ${renameTarget?.name || ''}`}
-        onClose={() => setRenameTarget(null)}
+        open={createOpen}
+        title="Cadastrar pessoa no sistema"
+        onClose={() => setCreateOpen(false)}
+      >
+        <form onSubmit={handleCreatePerson} className="space-y-4">
+          <div className="space-y-1.5">
+            <label
+              htmlFor="new-person-name"
+              className="block text-xs text-slate-400"
+            >
+              Nome completo
+            </label>
+            <input
+              id="new-person-name"
+              type="text"
+              autoFocus
+              required
+              maxLength={120}
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="Ex: Joao Silva"
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label
+              htmlFor="new-person-card"
+              className="block text-xs text-slate-400"
+            >
+              Numero da carteirinha
+            </label>
+            <input
+              id="new-person-card"
+              type="text"
+              required
+              maxLength={60}
+              value={newCardNumber}
+              onChange={(e) => setNewCardNumber(e.target.value)}
+              placeholder="Ex: 10245"
+              className="w-full px-3.5 py-2.5 text-sm font-mono-tabular rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <span className="block text-xs text-slate-400">
+              Foto para testes (opcional — se vazio, a foto e tirada no Primeiro
+              Acesso na catraca)
+            </span>
+            <div className="flex items-center gap-3">
+              {newPhotoUrl && (
+                <img
+                  src={newPhotoUrl}
+                  alt="Pre-visualizacao"
+                  className="w-14 h-14 rounded-lg object-cover border border-slate-700 shrink-0"
+                />
+              )}
+              <label className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 cursor-pointer transition-colors">
+                <ImagePlus className="w-4 h-4" />
+                {newPhotoUrl ? 'Trocar foto' : 'Selecionar foto'}
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={handleAdminPhotoChange}
+                />
+              </label>
+            </div>
+            {photoStatus && (
+              <p className="text-xs text-slate-300">{photoStatus}</p>
+            )}
+          </div>
+
+          {createErr && <p className="text-sm text-red-400">{createErr}</p>}
+
+          <div className="flex justify-end gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={() => setCreateOpen(false)}
+              className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              disabled={creating}
+              className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors disabled:opacity-60"
+            >
+              {creating ? 'Salvando...' : 'Salvar cadastro'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Edit Person Modal */}
+      <Modal
+        open={editTarget !== null}
+        title={`Editar ${editTarget?.name || ''}`}
+        onClose={() => setEditTarget(null)}
         maxWidth="max-w-sm"
       >
-        <form onSubmit={handleRenameConfirm} className="space-y-4">
+        <form onSubmit={handleEditConfirm} className="space-y-4">
           <div className="space-y-1.5">
+            <label className="block text-xs text-slate-400">Nome</label>
             <input
               type="text"
               autoFocus
               maxLength={120}
-              value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+              value={editName}
+              onChange={(e) => setEditName(e.target.value)}
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
             />
-            {renameErr && <p className="text-sm text-red-400">{renameErr}</p>}
           </div>
+          <div className="space-y-1.5">
+            <label className="block text-xs text-slate-400">Carteirinha</label>
+            <input
+              type="text"
+              maxLength={60}
+              value={editCard}
+              onChange={(e) => setEditCard(e.target.value)}
+              className="w-full px-3.5 py-2.5 text-sm font-mono-tabular rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+            />
+          </div>
+          {editErr && <p className="text-sm text-red-400">{editErr}</p>}
           <div className="flex justify-end gap-2.5">
             <button
               type="button"
-              onClick={() => setRenameTarget(null)}
+              onClick={() => setEditTarget(null)}
               className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors"
             >
               Cancelar

@@ -1,0 +1,63 @@
+name: Build Catraca Facial APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies and build web app
+        run: |
+          npm install
+          npm run build
+
+      - name: Prepare Capacitor Android project
+        run: |
+          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npx cap add android
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(p, "utf8");
+            const perms = [
+              "<uses-permission android:name=\"android.permission.CAMERA\" />",
+              "<uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />",
+              "<uses-feature android:name=\"android.hardware.camera.autofocus\" android:required=\"false\" />"
+            ].filter(line => !xml.includes(line)).join("\n    ");
+            if (perms) {
+              xml = xml.replace("<application", perms + "\n\n    <application");
+              fs.writeFileSync(p, xml);
+            }
+          '
+          npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: ./android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: catraca-facial-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14

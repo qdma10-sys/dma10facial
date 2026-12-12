@@ -11,12 +11,14 @@ import {
   Settings2,
   ShieldAlert,
   UserCheck,
+  UserPlus,
   X,
 } from 'lucide-react';
 import { auth, formatAuthError, googleProvider } from '../firebase';
 import { accessLog } from '../services/accessLog';
 import {
   deletePersonCloud,
+  findPersonByCardCloud,
   findPersonInCloud,
   renamePersonCloud,
   setPersonBlockedCloud,
@@ -26,6 +28,7 @@ import {
 import {
   averageDescriptors,
   BLINK_WINDOW_MS,
+  captureCompressedPhoto,
   detectFacesFromMedia,
   detectLandmarksFromMedia,
   faceSimilarity,
@@ -51,7 +54,26 @@ type AdminModalView =
   | 'logs'
   | 'connect'
   | 'changePin'
-  | 'confirmClear';
+  | 'confirmClear'
+  | 'firstAccessCard'
+  | 'firstAccessConfirm';
+
+interface RegisteringTarget {
+  name: string;
+  cardNumber: string;
+  blocked: boolean;
+  existingId?: string;
+  isFirstAccess?: boolean;
+}
+
+interface FirstAccessCandidate {
+  id?: string;
+  name: string;
+  cardNumber: string;
+  blocked: boolean;
+  photoDataUrl?: string;
+  hasEmbedding: boolean;
+}
 
 interface KioskViewProps {
   user: User | null;
@@ -74,9 +96,17 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
     text: 'Carregando modelo facial...',
     tone: 'neutral',
   });
-  const [registeringName, setRegisteringName] = useState<string | null>(null);
+  const [registeringTarget, setRegisteringTarget] =
+    useState<RegisteringTarget | null>(null);
   const [sampleCount, setSampleCount] = useState(0);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  // First access states
+  const [firstAccessCard, setFirstAccessCard] = useState('');
+  const [firstAccessError, setFirstAccessError] = useState('');
+  const [firstAccessSearching, setFirstAccessSearching] = useState(false);
+  const [firstAccessCandidate, setFirstAccessCandidate] =
+    useState<FirstAccessCandidate | null>(null);
 
   // Admin dialog states
   const [modalView, setModalView] = useState<AdminModalView>(null);
@@ -97,10 +127,12 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
   const [localLogs, setLocalLogs] = useState(() => accessLog.recent(100));
 
   // Mutable refs for real-time recognition loop
+  const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastEmbedRunRef = useRef(0);
-  const registeringRef = useRef<string | null>(null);
+  const registeringRef = useRef<RegisteringTarget | null>(null);
+  const pendingPhotoRef = useRef<string | undefined>(undefined);
   const samplesRef = useRef<number[][]>([]);
-  const openEarBaselineRef = useRef(0.29);
+  const peakEarRef = useRef(0.30);
   const eyesClosedRef = useRef(false);
   const eyesClosedAtRef = useRef(0);
   const blinkAtRef = useRef(0);
@@ -120,8 +152,8 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
   }, [cloudPeople]);
 
   useEffect(() => {
-    registeringRef.current = registeringName;
-  }, [registeringName]);
+    registeringRef.current = registeringTarget;
+  }, [registeringTarget]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -173,8 +205,8 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode,
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
         },
         audio: false,
       });
@@ -272,32 +304,52 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
 
   const handleEmbedding = useCallback(
     async (vec: number[]) => {
-      const regName = registeringRef.current;
-      if (regName) {
+      const target = registeringRef.current;
+      if (target) {
         samplesRef.current.push(vec);
         const count = samplesRef.current.length;
         setSampleCount(count);
         setStatus({
-          text: `Cadastrando ${regName}... ${count}/${SAMPLES_REQUIRED}`,
+          text: `Cadastrando ${target.name}... ${count}/${SAMPLES_REQUIRED}`,
           tone: 'blue',
         });
 
         if (count >= SAMPLES_REQUIRED) {
           const finalVec = averageDescriptors(samplesRef.current);
-          const existingBlocked = faceStore.isBlocked(regName);
-          faceStore.save(regName, finalVec, existingBlocked);
+          const videoEl = videoRef.current;
+          const capturedPhoto =
+            pendingPhotoRef.current ||
+            (videoEl && videoEl.readyState >= 2
+              ? captureCompressedPhoto(videoEl, facingMode === 'user', 240)
+              : undefined);
+          pendingPhotoRef.current = undefined;
+
+          const localBlocked = faceStore.isBlocked(target.name) || target.blocked;
+          faceStore.save(
+            target.name,
+            finalVec,
+            localBlocked,
+            target.cardNumber,
+            capturedPhoto
+          );
           setPeopleList(faceStore.names());
 
           const currentUser = userRef.current;
           if (currentUser) {
-            const existingCloud = findPersonInCloud(cloudPeopleRef.current, regName);
+            const existingCloud = findPersonInCloud(
+              cloudPeopleRef.current,
+              target.name,
+              target.cardNumber
+            );
             try {
               await upsertPersonCloud(
                 currentUser,
-                regName,
+                target.name,
                 finalVec,
-                existingCloud ? existingCloud.blocked : existingBlocked,
-                existingCloud?.id
+                existingCloud ? existingCloud.blocked : localBlocked,
+                target.existingId ?? existingCloud?.id,
+                target.cardNumber || existingCloud?.cardNumber,
+                capturedPhoto
               );
             } catch (err) {
               console.error('Erro ao salvar pessoa na nuvem:', err);
@@ -305,19 +357,33 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
           }
 
           registeringRef.current = null;
-          setRegisteringName(null);
+          setRegisteringTarget(null);
           samplesRef.current = [];
           setSampleCount(0);
-          holdUntilRef.current = performance.now() + 2200;
-          setStatus({ text: `Cadastrado: ${regName}`, tone: 'green' });
+          holdUntilRef.current = performance.now() + 2500;
+          setStatus({
+            text: target.isFirstAccess
+              ? `1º acesso concluido: ${target.name}`
+              : `Cadastrado: ${target.name}`,
+            tone: 'green',
+          });
+          if (target.isFirstAccess) {
+            showToast('Foto e biometria facial salvas no sistema');
+          }
         }
         return;
       }
 
-      const known = faceStore.all();
+      const known = faceStore.allWithEmbeddings();
       if (known.length === 0) {
         lastRecognizedRef.current = null;
-        setStatus({ text: 'Nenhuma pessoa cadastrada', tone: 'neutral' });
+        const hasPending = faceStore.all().length > 0;
+        setStatus({
+          text: hasPending
+            ? 'Nenhuma biometria cadastrada'
+            : 'Nenhuma pessoa cadastrada',
+          tone: 'neutral',
+        });
         return;
       }
 
@@ -361,27 +427,45 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
         });
       }
     },
-    [logOnce]
+    [facingMode, logOnce, showToast]
   );
 
-  // Real-time fast landmark (blink) + periodic embedding recognition loop
+  // Real-time fast landmark (blink) + periodic embedding recognition loop via offscreen 2D canvas
   useEffect(() => {
     if (!modelsReady || !cameraActive) return;
 
     let cancelled = false;
-    let timeoutId = 0;
+    let rafId = 0;
+
+    if (!captureCanvasRef.current) {
+      captureCanvasRef.current = document.createElement('canvas');
+    }
 
     const tick = async () => {
       if (cancelled) return;
       const video = videoRef.current;
-      if (!video || video.readyState < 2 || video.videoWidth === 0) {
-        timeoutId = window.setTimeout(() => void tick(), 100);
+      const cap = captureCanvasRef.current;
+      if (!video || !cap || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+        rafId = window.requestAnimationFrame(() => void tick());
         return;
       }
 
       try {
+        const targetW = Math.min(384, video.videoWidth);
+        const targetH = Math.max(1, Math.round((video.videoHeight * targetW) / video.videoWidth));
+        if (cap.width !== targetW || cap.height !== targetH) {
+          cap.width = targetW;
+          cap.height = targetH;
+        }
+        const capCtx = cap.getContext('2d', { willReadFrequently: true });
+        if (!capCtx) {
+          rafId = window.requestAnimationFrame(() => void tick());
+          return;
+        }
+        capCtx.drawImage(video, 0, 0, targetW, targetH);
+
         const now = performance.now();
-        const embedInterval = registeringRef.current ? 260 : 420;
+        const embedInterval = registeringRef.current ? 260 : 400;
         const shouldRunEmbed =
           now - lastEmbedRunRef.current >= embedInterval &&
           (registeringRef.current !== null || now >= holdUntilRef.current);
@@ -395,17 +479,17 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
 
         if (shouldRunEmbed) {
           lastEmbedRunRef.current = now;
-          faces = await detectFacesFromMedia(video);
+          faces = await detectFacesFromMedia(cap);
         } else {
-          faces = await detectLandmarksFromMedia(video);
+          faces = await detectLandmarksFromMedia(cap);
         }
 
         if (cancelled) return;
 
         drawBoxes(
           faces.map((f) => f.box),
-          video.videoWidth,
-          video.videoHeight
+          targetW,
+          targetH
         );
 
         if (faces.length === 0) {
@@ -414,7 +498,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
           if (!registeringRef.current && now >= holdUntilRef.current) {
             setStatus({ text: 'Procurando rostos...', tone: 'neutral' });
           }
-          timeoutId = window.setTimeout(() => void tick(), 60);
+          rafId = window.requestAnimationFrame(() => void tick());
           return;
         }
 
@@ -422,28 +506,23 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
           curr.box.width > prev.box.width ? curr : prev
         );
 
-        // Adaptive EAR blink detection
+        // Decaying-peak EAR blink detection
         const ear = (biggest.leftEar + biggest.rightEar) / 2;
-        const base = openEarBaselineRef.current;
-        const closeThreshold = Math.min(base - 0.03, base * 0.85);
-        const openThreshold = Math.max(0.20, base * 0.91);
-
-        if (!eyesClosedRef.current && ear > 0.20) {
-          if (ear >= base) {
-            openEarBaselineRef.current = base * 0.8 + ear * 0.2;
-          } else if (ear >= closeThreshold) {
-            openEarBaselineRef.current = base * 0.95 + ear * 0.05;
-          }
+        if (!eyesClosedRef.current && ear > 0.18) {
+          peakEarRef.current = Math.max(ear, peakEarRef.current * 0.992);
         }
+        const peak = peakEarRef.current;
+        const closeThreshold = Math.max(0.20, peak * 0.88);
+        const openThreshold = Math.max(0.22, peak * 0.93);
 
-        if (ear < closeThreshold || ear < 0.20) {
+        if (ear < closeThreshold) {
           if (!eyesClosedRef.current) {
             eyesClosedRef.current = true;
             eyesClosedAtRef.current = now;
           }
-        } else if (ear > openThreshold && eyesClosedRef.current) {
+        } else if (ear >= openThreshold && eyesClosedRef.current) {
           eyesClosedRef.current = false;
-          if (now - eyesClosedAtRef.current < 1600) {
+          if (now - eyesClosedAtRef.current < 2000) {
             blinkAtRef.current = now;
             const recent = lastRecognizedRef.current;
             if (
@@ -463,11 +542,11 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
           }
         }
 
-        if (biggest.box.width < video.videoWidth * MIN_FACE_WIDTH_RATIO) {
+        if (biggest.box.width < targetW * MIN_FACE_WIDTH_RATIO) {
           if (now >= holdUntilRef.current) {
             setStatus({ text: 'Aproxime-se da camera', tone: 'neutral' });
           }
-          timeoutId = window.setTimeout(() => void tick(), 60);
+          rafId = window.requestAnimationFrame(() => void tick());
           return;
         }
 
@@ -481,15 +560,15 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
       }
 
       if (!cancelled) {
-        timeoutId = window.setTimeout(() => void tick(), 45);
+        rafId = window.requestAnimationFrame(() => void tick());
       }
     };
 
-    timeoutId = window.setTimeout(() => void tick(), 60);
+    rafId = window.requestAnimationFrame(() => void tick());
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timeoutId);
+      window.cancelAnimationFrame(rafId);
     };
   }, [modelsReady, cameraActive, drawBoxes, handleEmbedding, logOnce]);
 
@@ -513,6 +592,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
         );
         // If registering from a static photo, complete registration or add sample
         if (registeringRef.current) {
+          pendingPhotoRef.current = captureCompressedPhoto(img, false, 240);
           while (samplesRef.current.length < SAMPLES_REQUIRED) {
             await handleEmbedding(biggest.descriptor);
           }
@@ -527,6 +607,87 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
         URL.revokeObjectURL(img.src);
       }
     };
+  };
+
+  // First access handlers
+  const openFirstAccess = () => {
+    if (!modelsReady) {
+      showToast('Aguarde o carregamento do modelo facial');
+      return;
+    }
+    setFirstAccessCard('');
+    setFirstAccessError('');
+    setFirstAccessCandidate(null);
+    setModalView('firstAccessCard');
+  };
+
+  const handleFirstAccessSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = firstAccessCard.trim();
+    if (!clean) {
+      setFirstAccessError('Informe o numero da carteirinha.');
+      return;
+    }
+
+    setFirstAccessError('');
+    setFirstAccessSearching(true);
+    try {
+      let candidate: FirstAccessCandidate | null = null;
+
+      if (user) {
+        const cloudMatch = await findPersonByCardCloud(clean, cloudPeople);
+        if (cloudMatch) {
+          candidate = {
+            id: cloudMatch.id,
+            name: cloudMatch.name,
+            cardNumber: cloudMatch.cardNumber || clean,
+            blocked: cloudMatch.blocked,
+            photoDataUrl: cloudMatch.photoDataUrl,
+            hasEmbedding: cloudMatch.embedding.length > 0,
+          };
+        }
+      }
+
+      if (!candidate) {
+        const localMatch = faceStore.findByCardNumber(clean);
+        if (localMatch) {
+          candidate = {
+            name: localMatch.name,
+            cardNumber: localMatch.cardNumber || clean,
+            blocked: localMatch.blocked,
+            photoDataUrl: localMatch.photoDataUrl,
+            hasEmbedding: localMatch.embedding.length > 0,
+          };
+        }
+      }
+
+      if (!candidate) {
+        setFirstAccessError(
+          user
+            ? 'Carteirinha nao encontrada no sistema. Procure a administracao.'
+            : 'Carteirinha nao encontrada. Conecte este terminal ao painel ou procure a administracao.'
+        );
+        return;
+      }
+
+      if (candidate.blocked) {
+        setFirstAccessError(
+          `Cadastro bloqueado para ${candidate.name}. Procure a administracao.`
+        );
+        return;
+      }
+
+      setFirstAccessCandidate(candidate);
+      setModalView('firstAccessConfirm');
+    } catch (err) {
+      setFirstAccessError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao consultar carteirinha no sistema.'
+      );
+    } finally {
+      setFirstAccessSearching(false);
+    }
   };
 
   // Admin handlers
@@ -546,13 +707,14 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
     }
   };
 
-  const startRegistration = (name: string) => {
+  const startRegistration = (target: RegisteringTarget) => {
     samplesRef.current = [];
+    pendingPhotoRef.current = undefined;
     setSampleCount(0);
-    registeringRef.current = name;
-    setRegisteringName(name);
+    registeringRef.current = target;
+    setRegisteringTarget(target);
     setModalView(null);
-    setStatus({ text: `Olhe para a camera, ${name}...`, tone: 'blue' });
+    setStatus({ text: `Olhe para a camera, ${target.name}...`, tone: 'blue' });
   };
 
   const submitNewPersonName = (e: React.FormEvent) => {
@@ -567,7 +729,11 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
       return;
     }
     setNameError('');
-    startRegistration(trimmed);
+    startRegistration({
+      name: trimmed,
+      cardNumber: '',
+      blocked: false,
+    });
   };
 
   const handleToggleBlock = async (name: string) => {
@@ -779,12 +945,13 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
           </span>
         </div>
 
-        {registeringName && (
+        {registeringTarget ? (
           <button
             type="button"
             onClick={() => {
               registeringRef.current = null;
-              setRegisteringName(null);
+              pendingPhotoRef.current = undefined;
+              setRegisteringTarget(null);
               samplesRef.current = [];
               setSampleCount(0);
               setStatus({ text: 'Procurando rostos...', tone: 'neutral' });
@@ -794,6 +961,19 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
             <X className="w-4 h-4" />
             Cancelar ({sampleCount}/{SAMPLES_REQUIRED})
           </button>
+        ) : (
+          ((status.tone === 'red' &&
+            status.text.startsWith('Nao reconhecido')) ||
+            status.text === 'Nenhuma biometria cadastrada') && (
+            <button
+              type="button"
+              onClick={openFirstAccess}
+              className="inline-flex items-center gap-2 px-4 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white border border-blue-400/40 text-sm font-semibold shadow-lg transition-colors"
+            >
+              <UserPlus className="w-4 h-4" />
+              Primeiro Acesso
+            </button>
+          )
         )}
       </div>
 
@@ -805,7 +985,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
       )}
 
       {/* Bottom-Right Controls */}
-      <div className="absolute bottom-5 right-5 z-20 flex items-center gap-2.5">
+      <div className="absolute bottom-5 right-5 z-20 flex flex-wrap items-center justify-end gap-2.5">
         {cameraActive && (
           <>
             <button
@@ -833,6 +1013,15 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
             </button>
           </>
         )}
+
+        <button
+          type="button"
+          onClick={openFirstAccess}
+          className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600/95 hover:bg-blue-500 text-white border border-blue-400/40 backdrop-blur-md text-sm font-semibold shadow-lg transition-colors"
+        >
+          <UserPlus className="w-4 h-4" />
+          Primeiro Acesso
+        </button>
 
         <button
           type="button"
@@ -1036,31 +1225,40 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
           </p>
         ) : (
           <div className="max-h-80 overflow-y-auto divide-y divide-slate-800 border border-slate-800 rounded-lg">
-            {peopleList.map((name) => {
-              const blocked = faceStore.isBlocked(name);
-              return (
-                <button
-                  key={name}
-                  type="button"
-                  onClick={() => {
-                    setSelectedPerson(name);
-                    setModalView('personMenu');
-                  }}
-                  className="w-full text-left px-4 py-3 text-sm hover:bg-slate-800/80 transition-colors flex items-center justify-between gap-3"
+            {faceStore.all().map((person) => (
+              <button
+                key={person.name}
+                type="button"
+                onClick={() => {
+                  setSelectedPerson(person.name);
+                  setModalView('personMenu');
+                }}
+                className="w-full text-left px-4 py-3 text-sm hover:bg-slate-800/80 transition-colors flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="font-medium text-slate-100 truncate">
+                    {person.name}
+                  </div>
+                  <div className="text-xs text-slate-400 flex items-center gap-2">
+                    {person.cardNumber && (
+                      <span className="font-mono-tabular">
+                        Carteirinha {person.cardNumber}
+                      </span>
+                    )}
+                    {person.embedding.length === 0 && (
+                      <span className="text-amber-400">Sem biometria</span>
+                    )}
+                  </div>
+                </div>
+                <span
+                  className={`text-xs shrink-0 ${
+                    person.blocked ? 'text-red-400' : 'text-emerald-400'
+                  }`}
                 >
-                  <span className="font-medium text-slate-100 truncate">
-                    {name}
-                  </span>
-                  <span
-                    className={`text-xs shrink-0 ${
-                      blocked ? 'text-red-400' : 'text-emerald-400'
-                    }`}
-                  >
-                    {blocked ? 'Bloqueado' : 'Ativo'}
-                  </span>
-                </button>
-              );
-            })}
+                  {person.blocked ? 'Bloqueado' : 'Ativo'}
+                </span>
+              </button>
+            ))}
           </div>
         )}
         <div className="flex justify-end pt-4">
@@ -1111,7 +1309,22 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
                     showToast('Modelo nao carregado');
                     return;
                   }
-                  startRegistration(selectedPerson);
+                  const localPerson = faceStore
+                    .all()
+                    .find((p) => p.name === selectedPerson);
+                  const cloudMatch = findPersonInCloud(
+                    cloudPeople,
+                    selectedPerson,
+                    localPerson?.cardNumber
+                  );
+                  startRegistration({
+                    name: selectedPerson,
+                    cardNumber:
+                      localPerson?.cardNumber || cloudMatch?.cardNumber || '',
+                    blocked:
+                      localPerson?.blocked ?? cloudMatch?.blocked ?? false,
+                    existingId: cloudMatch?.id,
+                  });
                 }}
                 className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors"
               >
@@ -1446,6 +1659,134 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
             Apagar
           </button>
         </div>
+      </Modal>
+      {/* Modal 12: First Access - Card Number Lookup */}
+      <Modal
+        open={modalView === 'firstAccessCard'}
+        title="Primeiro acesso"
+        onClose={() => setModalView(null)}
+        maxWidth="max-w-sm"
+      >
+        <form onSubmit={handleFirstAccessSearch} className="space-y-4">
+          <p className="text-sm text-slate-300">
+            Digite o numero da sua carteirinha para localizar seu cadastro no
+            sistema e registrar sua foto facial.
+          </p>
+          <div className="space-y-1.5">
+            <label
+              htmlFor="first-access-card"
+              className="block text-sm text-slate-300 font-medium"
+            >
+              Numero da carteirinha
+            </label>
+            <input
+              id="first-access-card"
+              type="text"
+              autoFocus
+              maxLength={60}
+              value={firstAccessCard}
+              onChange={(e) => setFirstAccessCard(e.target.value)}
+              placeholder="Ex: 10245"
+              className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-100 font-mono-tabular focus:outline-none focus:border-blue-500"
+            />
+            {firstAccessError && (
+              <p className="text-sm text-red-400">{firstAccessError}</p>
+            )}
+          </div>
+          <div className="flex justify-end gap-2.5">
+            <button
+              type="button"
+              onClick={() => setModalView(null)}
+              className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              disabled={firstAccessSearching}
+              className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors disabled:opacity-60"
+            >
+              {firstAccessSearching ? 'Buscando...' : 'Buscar'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Modal 13: First Access - Confirm Identity */}
+      <Modal
+        open={modalView === 'firstAccessConfirm' && firstAccessCandidate !== null}
+        title="Confirmar seus dados"
+        onClose={() => setModalView('firstAccessCard')}
+        maxWidth="max-w-sm"
+      >
+        {firstAccessCandidate && (
+          <div className="space-y-4">
+            <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center gap-3.5">
+              {firstAccessCandidate.photoDataUrl ? (
+                <img
+                  src={firstAccessCandidate.photoDataUrl}
+                  alt={firstAccessCandidate.name}
+                  className="w-14 h-14 rounded-lg object-cover border border-slate-700 shrink-0"
+                />
+              ) : (
+                <div className="w-14 h-14 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-base font-semibold text-slate-300 shrink-0">
+                  {firstAccessCandidate.name.slice(0, 2).toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0 space-y-0.5">
+                <div className="font-semibold text-slate-100 text-base truncate">
+                  {firstAccessCandidate.name}
+                </div>
+                <div className="text-xs font-mono-tabular text-slate-300">
+                  Carteirinha: {firstAccessCandidate.cardNumber}
+                </div>
+                <div className="text-xs text-slate-400">
+                  {firstAccessCandidate.hasEmbedding
+                    ? 'Biometria ja cadastrada (sera atualizada)'
+                    : 'Aguardando foto facial'}
+                </div>
+              </div>
+            </div>
+
+            <p className="text-sm font-medium text-slate-200">
+              Os dados acima sao seus?
+            </p>
+
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setFirstAccessError('');
+                  setModalView('firstAccessCard');
+                }}
+                className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors"
+              >
+                Nao, corrigir
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const candidate = firstAccessCandidate;
+                  startRegistration({
+                    name: candidate.name,
+                    cardNumber: candidate.cardNumber,
+                    blocked: candidate.blocked,
+                    existingId: candidate.id,
+                    isFirstAccess: true,
+                  });
+                  if (!cameraActive) {
+                    showToast(
+                      'Ative a camera ou clique em Testar com foto para enviar sua foto.'
+                    );
+                  }
+                }}
+                className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors"
+              >
+                Sim, tirar foto
+              </button>
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );

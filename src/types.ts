@@ -2,7 +2,9 @@ export type AccessEventType = 'LIBERADO' | 'BLOQUEADO';
 
 export interface StoredPerson {
   name: string;
+  cardNumber: string;
   embedding: number[];
+  photoDataUrl?: string;
   blocked: boolean;
   updatedAt: number;
 }

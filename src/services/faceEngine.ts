@@ -7,6 +7,11 @@ export const SIMILARITY_THRESHOLD = 0.72;
 export const RETENTION_DAYS = 90;
 export const MIN_FACE_WIDTH_RATIO = 0.15;
 
+const TINY_DETECTOR_OPTIONS = new faceapi.TinyFaceDetectorOptions({
+  inputSize: 224,
+  scoreThreshold: 0.45,
+});
+
 export interface FaceLandmarksResult {
   box: DetectedFaceBox;
   leftEar: number;
@@ -28,7 +33,7 @@ export async function loadFaceModels(): Promise<void> {
     const modelUrl = '/models';
     await Promise.all([
       faceapi.nets.tinyFaceDetector.loadFromUri(modelUrl),
-      faceapi.nets.faceLandmark68Net.loadFromUri(modelUrl),
+      faceapi.nets.faceLandmark68TinyNet.loadFromUri(modelUrl),
       faceapi.nets.faceRecognitionNet.loadFromUri(modelUrl),
     ]);
     modelsLoaded = true;
@@ -86,7 +91,6 @@ export function faceSimilarity(liveRaw: number[], stored: number[]): number {
   const storedNorm = vectorNorm(stored);
   if (liveNorm <= 1e-6 || storedNorm <= 1e-6) return -1;
 
-  // Backward compatibility if a stored vector was previously L2-normalized (norm ~1.0)
   const scaleStored =
     Math.abs(storedNorm - 1.0) < 0.03 && liveNorm < 0.92 ? liveNorm : 1.0;
 
@@ -104,14 +108,8 @@ export async function detectLandmarksFromMedia(
 ): Promise<FaceLandmarksResult[]> {
   await loadFaceModels();
   const detections = await faceapi
-    .detectAllFaces(
-      media,
-      new faceapi.TinyFaceDetectorOptions({
-        inputSize: 256,
-        scoreThreshold: 0.45,
-      })
-    )
-    .withFaceLandmarks();
+    .detectAllFaces(media, TINY_DETECTOR_OPTIONS)
+    .withFaceLandmarks(true);
 
   return detections.map((d) => {
     const leftEar = eyeAspectRatio(d.landmarks.getLeftEye());
@@ -135,14 +133,8 @@ export async function detectFacesFromMedia(
 ): Promise<FaceDetectionResult[]> {
   await loadFaceModels();
   const detections = await faceapi
-    .detectAllFaces(
-      media,
-      new faceapi.TinyFaceDetectorOptions({
-        inputSize: 320,
-        scoreThreshold: 0.45,
-      })
-    )
-    .withFaceLandmarks()
+    .detectAllFaces(media, TINY_DETECTOR_OPTIONS)
+    .withFaceLandmarks(true)
     .withFaceDescriptors();
 
   return detections.map((d) => {
@@ -162,3 +154,43 @@ export async function detectFacesFromMedia(
     };
   });
 }
+
+export function captureCompressedPhoto(
+  media: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
+  mirror = false,
+  maxSize = 240
+): string | undefined {
+  const srcW =
+    media instanceof HTMLVideoElement
+      ? media.videoWidth
+      : media instanceof HTMLImageElement
+        ? media.naturalWidth || media.width
+        : media.width;
+  const srcH =
+    media instanceof HTMLVideoElement
+      ? media.videoHeight
+      : media instanceof HTMLImageElement
+        ? media.naturalHeight || media.height
+        : media.height;
+
+  if (!srcW || !srcH) return undefined;
+
+  const scale = Math.min(1, maxSize / Math.max(srcW, srcH));
+  const w = Math.max(1, Math.round(srcW * scale));
+  const h = Math.max(1, Math.round(srcH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return undefined;
+
+  if (mirror) {
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+  }
+  ctx.drawImage(media, 0, 0, w, h);
+
+  return canvas.toDataURL('image/jpeg', 0.72);
+}
+

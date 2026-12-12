@@ -14,12 +14,18 @@ function readMap(): StoredMap {
     const parsed = JSON.parse(raw) as Record<string, Partial<StoredPerson>>;
     const out: StoredMap = {};
     for (const [name, item] of Object.entries(parsed)) {
-      if (item && Array.isArray(item.embedding)) {
+      if (item) {
         out[name] = {
           name,
-          embedding: item.embedding.map(Number),
+          cardNumber: typeof item.cardNumber === 'string' ? item.cardNumber : '',
+          embedding: Array.isArray(item.embedding)
+            ? item.embedding.map(Number)
+            : [],
+          photoDataUrl:
+            typeof item.photoDataUrl === 'string' ? item.photoDataUrl : undefined,
           blocked: item.blocked === true,
-          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : Date.now(),
+          updatedAt:
+            typeof item.updatedAt === 'number' ? item.updatedAt : Date.now(),
         };
       }
     }
@@ -44,6 +50,12 @@ export const faceStore = {
     );
   },
 
+  allWithEmbeddings(): StoredPerson[] {
+    return Object.values(readMap())
+      .filter((p) => p.embedding.length > 0)
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+  },
+
   allMap(): StoredMap {
     return readMap();
   },
@@ -62,14 +74,32 @@ export const faceStore = {
     );
   },
 
-  save(name: string, embedding: number[], blocked?: boolean): void {
+  findByCardNumber(cardNumber: string): StoredPerson | undefined {
+    const clean = cardNumber.trim().toLowerCase();
+    if (!clean) return undefined;
+    return Object.values(readMap()).find(
+      (p) => p.cardNumber.trim().toLowerCase() === clean
+    );
+  },
+
+  save(
+    name: string,
+    embedding: number[],
+    blocked?: boolean,
+    cardNumber?: string,
+    photoDataUrl?: string
+  ): void {
     const trimmed = name.trim().slice(0, 120);
     if (!trimmed) return;
     const map = readMap();
     const prev = map[trimmed];
     map[trimmed] = {
       name: trimmed,
+      cardNumber:
+        cardNumber !== undefined ? cardNumber.trim() : prev?.cardNumber ?? '',
       embedding,
+      photoDataUrl:
+        photoDataUrl !== undefined ? photoDataUrl : prev?.photoDataUrl,
       blocked: blocked ?? prev?.blocked ?? false,
       updatedAt: Date.now(),
     };
@@ -125,7 +155,9 @@ export const faceStore = {
     for (const p of people) {
       map[p.name] = {
         name: p.name,
+        cardNumber: p.cardNumber || '',
         embedding: p.embedding,
+        photoDataUrl: p.photoDataUrl,
         blocked: p.blocked,
         updatedAt: p.updatedAt || Date.now(),
       };

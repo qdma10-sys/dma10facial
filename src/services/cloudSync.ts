@@ -20,7 +20,11 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import type { AccessEventType, CloudLogEntry, CloudPerson, StoredPerson } from '../types';
 import { faceStore } from './faceStore';
 
-export function makePersonDocId(name: string): string {
+export function makePersonDocId(name: string, cardNumber?: string): string {
+  const cleanCard = (cardNumber || '').trim().replace(/\//g, '_');
+  if (cleanCard) {
+    return 'c_' + cleanCard;
+  }
   return 'p_' + name.trim().replace(/\//g, '_');
 }
 
@@ -55,14 +59,20 @@ export function subscribePeople(
       for (const d of snap.docs) {
         const data = d.data();
         const name = typeof data.name === 'string' ? data.name : d.id;
+        const cardNumber =
+          typeof data.cardNumber === 'string' ? data.cardNumber : '';
         const embedding = Array.isArray(data.embedding)
           ? data.embedding.map(Number)
           : [];
+        const photoDataUrl =
+          typeof data.photoDataUrl === 'string' ? data.photoDataUrl : undefined;
         cloudNames.add(name.toLowerCase());
         rows.push({
           id: d.id,
           name,
+          cardNumber,
           embedding,
+          photoDataUrl,
           blocked: data.blocked === true,
           ownerId: typeof data.ownerId === 'string' ? data.ownerId : user.uid,
           updatedAt: toMillis(data.updatedAt),
@@ -80,22 +90,29 @@ export function subscribePeople(
         faceStore.markMigratedFor(user.uid);
         if (toMigrate.length > 0) {
           for (const local of toMigrate) {
-            await upsertPersonCloud(user, local.name, local.embedding, local.blocked);
+            await upsertPersonCloud(
+              user,
+              local.name,
+              local.embedding,
+              local.blocked,
+              undefined,
+              local.cardNumber,
+              local.photoDataUrl
+            );
           }
           return;
         }
       }
 
-      // Keep local face store synced for recognition (ignore empty embeddings)
       faceStore.replaceAll(
-        rows
-          .filter((r) => r.embedding.length > 0)
-          .map((r) => ({
-            name: r.name,
-            embedding: r.embedding,
-            blocked: r.blocked,
-            updatedAt: r.updatedAt,
-          }))
+        rows.map((r) => ({
+          name: r.name,
+          cardNumber: r.cardNumber,
+          embedding: r.embedding,
+          photoDataUrl: r.photoDataUrl,
+          blocked: r.blocked,
+          updatedAt: r.updatedAt,
+        }))
       );
       onData(rows);
     },
@@ -113,29 +130,32 @@ export async function upsertPersonCloud(
   name: string,
   embedding: number[],
   blocked: boolean,
-  existingId?: string
+  existingId?: string,
+  cardNumber?: string,
+  photoDataUrl?: string
 ): Promise<string> {
   const safeName = name.trim().slice(0, 120);
   if (!safeName) throw new Error('Nome invalido.');
-  if (embedding.length === 0) {
-    throw new Error('Vetor facial invalido.');
-  }
 
-  const personId = existingId || makePersonDocId(safeName);
+  const personId = existingId || makePersonDocId(safeName, cardNumber);
   const path = `people/${personId}`;
   const ref = doc(db, 'people', personId);
 
+  const payload: Record<string, unknown> = {
+    name: safeName,
+    embedding,
+    blocked,
+    updatedAt: Date.now(),
+  };
+  if (cardNumber !== undefined) {
+    payload.cardNumber = cardNumber.trim().slice(0, 60);
+  }
+  if (photoDataUrl !== undefined) {
+    payload.photoDataUrl = photoDataUrl;
+  }
+
   try {
-    await setDoc(
-      ref,
-      {
-        name: safeName,
-        embedding,
-        blocked,
-        updatedAt: Date.now(),
-      },
-      { merge: true }
-    );
+    await setDoc(ref, payload, { merge: true });
     return personId;
   } catch (error) {
     handleFirestoreError(
@@ -143,6 +163,45 @@ export async function upsertPersonCloud(
       existingId ? OperationType.UPDATE : OperationType.CREATE,
       path
     );
+  }
+}
+
+export async function findPersonByCardCloud(
+  cardNumber: string,
+  cloudPeople: CloudPerson[]
+): Promise<CloudPerson | null> {
+  const clean = cardNumber.trim();
+  if (!clean) return null;
+
+  const localMatch = cloudPeople.find(
+    (p) => p.cardNumber.trim().toLowerCase() === clean.toLowerCase()
+  );
+  if (localMatch) return localMatch;
+
+  const path = 'people';
+  try {
+    const q = query(
+      collection(db, path),
+      where('cardNumber', '==', clean),
+      limit(1)
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) return null;
+    const d = snap.docs[0];
+    const data = d.data();
+    return {
+      id: d.id,
+      name: typeof data.name === 'string' ? data.name : d.id,
+      cardNumber: typeof data.cardNumber === 'string' ? data.cardNumber : clean,
+      embedding: Array.isArray(data.embedding) ? data.embedding.map(Number) : [],
+      photoDataUrl:
+        typeof data.photoDataUrl === 'string' ? data.photoDataUrl : undefined,
+      blocked: data.blocked === true,
+      ownerId: typeof data.ownerId === 'string' ? data.ownerId : '',
+      updatedAt: toMillis(data.updatedAt),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
   }
 }
 
@@ -154,6 +213,26 @@ export async function setPersonBlockedCloud(
   try {
     await updateDoc(doc(db, 'people', personId), {
       blocked,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updatePersonDetailsCloud(
+  personId: string,
+  name: string,
+  cardNumber: string
+): Promise<void> {
+  const safeName = name.trim().slice(0, 120);
+  const safeCard = cardNumber.trim().slice(0, 60);
+  if (!safeName) throw new Error('Nome invalido.');
+  const path = `people/${personId}`;
+  try {
+    await updateDoc(doc(db, 'people', personId), {
+      name: safeName,
+      cardNumber: safeCard,
+      updatedAt: Date.now(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -271,8 +350,15 @@ export async function purgeOldLogsCloud(
 
 export function findPersonInCloud(
   cloudPeople: CloudPerson[],
-  name: string
+  name: string,
+  cardNumber?: string
 ): CloudPerson | undefined {
+  if (cardNumber && cardNumber.trim()) {
+    const byCard = cloudPeople.find(
+      (p) => p.cardNumber.trim().toLowerCase() === cardNumber.trim().toLowerCase()
+    );
+    if (byCard) return byCard;
+  }
   return cloudPeople.find(
     (p) => p.name.toLowerCase() === name.trim().toLowerCase()
   );
