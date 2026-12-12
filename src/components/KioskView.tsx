@@ -84,6 +84,28 @@ interface KioskViewProps {
   fullscreen?: boolean;
 }
 
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(label));
+    }, ms);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export function KioskView({ user, fullscreen = false }: KioskViewProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -146,8 +168,17 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
   const [esp32Testing, setEsp32Testing] = useState(false);
   const [esp32TestMsg, setEsp32TestMsg] = useState('');
 
-  // Mutable refs for real-time recognition loop
+  // Mutable refs for real-time recognition loop & camera lifecycle
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeStreamRef = useRef<MediaStream | null>(null);
+  const cameraSeqRef = useRef(0);
+  const modalOpenRef = useRef(false);
+  const syncingRef = useRef(false);
+  const initialSyncAttemptedRef = useRef(false);
+  const lastStatusRef = useRef<KioskStatus>({
+    text: 'Carregando modelo facial...',
+    tone: 'neutral',
+  });
   const lastEmbedRunRef = useRef(0);
   const registeringRef = useRef<RegisteringTarget | null>(null);
   const pendingPhotoRef = useRef<string | undefined>(undefined);
@@ -162,6 +193,17 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
   const lastRelayAtRef = useRef(0);
   const userRef = useRef<User | null>(user);
 
+  const setStatusSafe = useCallback((next: KioskStatus) => {
+    if (
+      lastStatusRef.current.text === next.text &&
+      lastStatusRef.current.tone === next.tone
+    ) {
+      return;
+    }
+    lastStatusRef.current = next;
+    setStatus(next);
+  }, []);
+
   const refreshSyncStats = useCallback(() => {
     setPeopleList(faceStore.names());
     setTabletName(faceStore.tabletName());
@@ -174,6 +216,10 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
   useEffect(() => {
     userRef.current = user;
   }, [user]);
+
+  useEffect(() => {
+    modalOpenRef.current = modalView !== null;
+  }, [modalView]);
 
   useEffect(() => {
     registeringRef.current = registeringTarget;
@@ -190,6 +236,8 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
         showToast('Conecte esta catraca ao painel primeiro');
         return;
       }
+      if (syncingRef.current) return;
+      syncingRef.current = true;
       setSyncing(true);
       try {
         const summary = await syncKioskWithCloud(
@@ -199,6 +247,14 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
           fullSync
         );
         refreshSyncStats();
+        if (
+          faceStore.allWithEmbeddings().length > 0 &&
+          (lastStatusRef.current.text === 'Nenhuma pessoa cadastrada' ||
+            lastStatusRef.current.text === 'Conecte em Administrar > Nuvem' ||
+            lastStatusRef.current.text === 'Nenhuma biometria cadastrada')
+        ) {
+          setStatusSafe({ text: 'Procurando rostos...', tone: 'neutral' });
+        }
         showToast(
           `Atualizado: ${summary.uploadedPeople} cadastro(s) e ${summary.uploadedLogs} acesso(s) enviados, ${summary.downloadedUpdates} baixado(s).`
         );
@@ -206,16 +262,25 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
         const msg = err instanceof Error ? err.message : 'Erro ao sincronizar';
         showToast(msg);
       } finally {
+        syncingRef.current = false;
         setSyncing(false);
       }
     },
-    [refreshSyncStats, showToast]
+    [refreshSyncStats, setStatusSafe, showToast]
   );
 
-  // Only perform an automatic download once when first connected (lastSyncAt === 0)
+  // Automatic full download if local cache is empty when connected
   useEffect(() => {
-    if (user && faceStore.lastSyncAt() === 0) {
-      void handleSyncNow(false);
+    if (!user) {
+      initialSyncAttemptedRef.current = false;
+      return;
+    }
+    if (
+      !initialSyncAttemptedRef.current &&
+      (faceStore.lastSyncAt() === 0 || faceStore.all().length === 0)
+    ) {
+      initialSyncAttemptedRef.current = true;
+      void handleSyncNow(true);
     }
   }, [user, handleSyncNow]);
 
@@ -237,29 +302,53 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
       .then(() => {
         if (!cancelled) {
           setModelsReady(true);
-          setStatus({ text: 'Procurando rostos...', tone: 'neutral' });
+          setStatusSafe({ text: 'Procurando rostos...', tone: 'neutral' });
         }
       })
       .catch((err) => {
         if (!cancelled) {
           const msg = err instanceof Error ? err.message : String(err);
           setModelError(msg);
-          setStatus({ text: `Erro no modelo: ${msg}`, tone: 'red' });
+          setStatusSafe({ text: `Erro no modelo: ${msg}`, tone: 'red' });
         }
       });
     return () => {
       cancelled = true;
     };
+  }, [setStatusSafe]);
+
+  const stopCameraStream = useCallback(() => {
+    if (activeStreamRef.current) {
+      activeStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      activeStreamRef.current = null;
+    }
+    const video = videoRef.current;
+    if (video) {
+      if (video.srcObject instanceof MediaStream) {
+        video.srcObject.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+      }
+      video.pause();
+      video.srcObject = null;
+    }
   }, []);
 
-  // Start camera stream
+  // Start camera stream (serialized with cameraSeqRef to prevent iPadOS WebKit freeze on remount)
   const startCamera = useCallback(async () => {
+    const seq = ++cameraSeqRef.current;
     setCameraError(null);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setCameraError('Navegador sem suporte a camera neste contexto.');
       setCameraActive(false);
       return;
     }
+
+    stopCameraStream();
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -271,34 +360,71 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
         audio: false,
       });
 
+      if (seq !== cameraSeqRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
       const video = videoRef.current;
       if (!video) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
-      if (video.srcObject instanceof MediaStream) {
-        video.srcObject.getTracks().forEach((t) => t.stop());
+
+      activeStreamRef.current = stream;
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.onended = () => {
+          if (seq === cameraSeqRef.current) {
+            setCameraActive(false);
+            window.setTimeout(() => {
+              if (seq === cameraSeqRef.current) {
+                void startCamera();
+              }
+            }, 350);
+          }
+        };
       }
+
       video.srcObject = stream;
       await video.play();
+      if (seq !== cameraSeqRef.current) {
+        stopCameraStream();
+        return;
+      }
       setCameraActive(true);
     } catch {
+      if (seq !== cameraSeqRef.current) return;
       setCameraActive(false);
       setCameraError(
         'Permissao da camera negada ou nenhuma camera detectada. Voce pode tentar novamente ou testar com uma foto.'
       );
     }
-  }, [facingMode]);
+  }, [facingMode, stopCameraStream]);
 
   useEffect(() => {
     void startCamera();
-    const videoEl = videoRef.current;
-    return () => {
-      if (videoEl && videoEl.srcObject instanceof MediaStream) {
-        videoEl.srcObject.getTracks().forEach((t) => t.stop());
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      const video = videoRef.current;
+      const track = activeStreamRef.current?.getVideoTracks()[0];
+      if (!track || track.readyState === 'ended') {
+        void startCamera();
+      } else if (video && video.paused) {
+        void video.play().catch(() => {
+          void startCamera();
+        });
       }
     };
-  }, [startCamera]);
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    return () => {
+      cameraSeqRef.current += 1;
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+      stopCameraStream();
+    };
+  }, [startCamera, stopCameraStream]);
 
   const drawBoxes = useCallback(
     (boxes: DetectedFaceBox[], sourceW: number, sourceH: number) => {
@@ -388,7 +514,7 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
         samplesRef.current.push(vec);
         const count = samplesRef.current.length;
         setSampleCount(count);
-        setStatus({
+        setStatusSafe({
           text: `Cadastrando ${target.name}... ${count}/${SAMPLES_REQUIRED}`,
           tone: 'blue',
         });
@@ -442,7 +568,7 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
           samplesRef.current = [];
           setSampleCount(0);
           holdUntilRef.current = performance.now() + 2500;
-          setStatus({
+          setStatusSafe({
             text: target.isFirstAccess
               ? `1º acesso concluido: ${target.name}`
               : `Cadastrado: ${target.name}`,
@@ -462,13 +588,23 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
       const known = faceStore.allWithEmbeddings();
       if (known.length === 0) {
         lastRecognizedRef.current = null;
-        const hasPending = faceStore.all().length > 0;
-        setStatus({
-          text: hasPending
-            ? 'Nenhuma biometria cadastrada'
-            : 'Nenhuma pessoa cadastrada',
-          tone: 'neutral',
-        });
+        const totalLocal = faceStore.all().length;
+        if (totalLocal > 0) {
+          setStatusSafe({
+            text: 'Nenhuma biometria cadastrada',
+            tone: 'neutral',
+          });
+        } else if (!userRef.current) {
+          setStatusSafe({
+            text: 'Conecte em Administrar > Nuvem',
+            tone: 'neutral',
+          });
+        } else {
+          setStatusSafe({
+            text: 'Nenhuma pessoa cadastrada',
+            tone: 'neutral',
+          });
+        }
         return;
       }
 
@@ -485,14 +621,14 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
 
       if (bestScore < SIMILARITY_THRESHOLD) {
         lastRecognizedRef.current = null;
-        setStatus({ text: `Nao reconhecido (${scoreStr})`, tone: 'red' });
+        setStatusSafe({ text: `Nao reconhecido (${scoreStr})`, tone: 'red' });
         return;
       }
 
       if (faceStore.isBlocked(bestName)) {
         lastRecognizedRef.current = null;
         logOnce(bestName, 'BLOQUEADO');
-        setStatus({ text: `ACESSO BLOQUEADO: ${bestName}`, tone: 'red' });
+        setStatusSafe({ text: `ACESSO BLOQUEADO: ${bestName}`, tone: 'red' });
         return;
       }
 
@@ -503,16 +639,19 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
       if (blinkedRecently) {
         logOnce(bestName, 'LIBERADO');
         holdUntilRef.current = now + 2500;
-        setStatus({ text: `LIBERADO: ${bestName} (${scoreStr})`, tone: 'green' });
+        setStatusSafe({
+          text: `LIBERADO: ${bestName} (${scoreStr})`,
+          tone: 'green',
+        });
         blinkAtRef.current = 0;
       } else if (now >= holdUntilRef.current) {
-        setStatus({
+        setStatusSafe({
           text: `${bestName}: pisque os olhos (${scoreStr})`,
           tone: 'blue',
         });
       }
     },
-    [facingMode, logOnce, refreshSyncStats, showToast]
+    [facingMode, logOnce, refreshSyncStats, setStatusSafe, showToast]
   );
 
   // Real-time fast landmark (blink) + periodic embedding recognition loop via offscreen 2D canvas
@@ -521,30 +660,71 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
 
     let cancelled = false;
     let rafId = 0;
+    let timerId = 0;
 
     if (!captureCanvasRef.current) {
       captureCanvasRef.current = document.createElement('canvas');
     }
 
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      if (delayMs > 0) {
+        timerId = window.setTimeout(() => {
+          if (!cancelled) {
+            rafId = window.requestAnimationFrame(() => void tick());
+          }
+        }, delayMs);
+      } else {
+        rafId = window.requestAnimationFrame(() => void tick());
+      }
+    };
+
     const tick = async () => {
       if (cancelled) return;
+
+      // Pause WebGL face inference while modals or keyboard are open (prevents iPad WebKit freeze)
+      if (modalOpenRef.current || document.visibilityState === 'hidden') {
+        scheduleNext(180);
+        return;
+      }
+
       const video = videoRef.current;
       const cap = captureCanvasRef.current;
-      if (!video || !cap || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
-        rafId = window.requestAnimationFrame(() => void tick());
+      const track = activeStreamRef.current?.getVideoTracks()[0];
+      if (track && track.readyState === 'ended') {
+        setCameraActive(false);
+        void startCamera();
+        return;
+      }
+
+      if (video && video.paused) {
+        void video.play().catch(() => {});
+      }
+
+      if (
+        !video ||
+        !cap ||
+        video.readyState < 2 ||
+        video.videoWidth === 0 ||
+        video.videoHeight === 0
+      ) {
+        scheduleNext(100);
         return;
       }
 
       try {
         const targetW = Math.min(384, video.videoWidth);
-        const targetH = Math.max(1, Math.round((video.videoHeight * targetW) / video.videoWidth));
+        const targetH = Math.max(
+          1,
+          Math.round((video.videoHeight * targetW) / video.videoWidth)
+        );
         if (cap.width !== targetW || cap.height !== targetH) {
           cap.width = targetW;
           cap.height = targetH;
         }
         const capCtx = cap.getContext('2d', { willReadFrequently: true });
         if (!capCtx) {
-          rafId = window.requestAnimationFrame(() => void tick());
+          scheduleNext(100);
           return;
         }
         capCtx.drawImage(video, 0, 0, targetW, targetH);
@@ -564,9 +744,17 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
 
         if (shouldRunEmbed) {
           lastEmbedRunRef.current = now;
-          faces = await detectFacesFromMedia(cap);
+          faces = await withTimeout(
+            detectFacesFromMedia(cap),
+            4500,
+            'Timeout ao analisar rosto'
+          );
         } else {
-          faces = await detectLandmarksFromMedia(cap);
+          faces = await withTimeout(
+            detectLandmarksFromMedia(cap),
+            4500,
+            'Timeout ao detectar rosto'
+          );
         }
 
         if (cancelled) return;
@@ -581,9 +769,9 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
           eyesClosedRef.current = false;
           lastRecognizedRef.current = null;
           if (!registeringRef.current && now >= holdUntilRef.current) {
-            setStatus({ text: 'Procurando rostos...', tone: 'neutral' });
+            setStatusSafe({ text: 'Procurando rostos...', tone: 'neutral' });
           }
-          rafId = window.requestAnimationFrame(() => void tick());
+          scheduleNext(85);
           return;
         }
 
@@ -618,7 +806,7 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
             ) {
               logOnce(recent.name, 'LIBERADO');
               holdUntilRef.current = now + 2500;
-              setStatus({
+              setStatusSafe({
                 text: `LIBERADO: ${recent.name} (${recent.score})`,
                 tone: 'green',
               });
@@ -629,9 +817,9 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
 
         if (biggest.box.width < targetW * MIN_FACE_WIDTH_RATIO) {
           if (now >= holdUntilRef.current) {
-            setStatus({ text: 'Aproxime-se da camera', tone: 'neutral' });
+            setStatusSafe({ text: 'Aproxime-se da camera', tone: 'neutral' });
           }
-          rafId = window.requestAnimationFrame(() => void tick());
+          scheduleNext(85);
           return;
         }
 
@@ -640,22 +828,29 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
         }
       } catch {
         if (!cancelled) {
-          setStatus({ text: 'Erro ao ler o rosto', tone: 'red' });
+          setStatusSafe({ text: 'Erro ao ler o rosto', tone: 'red' });
         }
       }
 
-      if (!cancelled) {
-        rafId = window.requestAnimationFrame(() => void tick());
-      }
+      scheduleNext(85);
     };
 
     rafId = window.requestAnimationFrame(() => void tick());
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timerId);
       window.cancelAnimationFrame(rafId);
     };
-  }, [modelsReady, cameraActive, drawBoxes, handleEmbedding, logOnce]);
+  }, [
+    modelsReady,
+    cameraActive,
+    drawBoxes,
+    handleEmbedding,
+    logOnce,
+    setStatusSafe,
+    startCamera,
+  ]);
 
   // Fallback photo upload recognition/registration when webcam is unavailable
   const handlePhotoTest = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -976,6 +1171,7 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
       {/* Live Camera Feed */}
       <video
         ref={videoRef}
+        autoPlay
         playsInline
         muted
         className={`w-full h-full object-cover ${

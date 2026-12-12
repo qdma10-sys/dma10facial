@@ -235,6 +235,7 @@ export function PanelView({
   const [terminalsLoaded, setTerminalsLoaded] = useState(false);
   const [terminalsLoading, setTerminalsLoading] = useState(false);
   const [terminalsError, setTerminalsError] = useState('');
+  const [terminalsFallbackNotice, setTerminalsFallbackNotice] = useState(false);
 
   const handleEmailSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -302,8 +303,9 @@ export function PanelView({
     setTerminalsLoading(true);
     setTerminalsError('');
     try {
-      const rows = await fetchTerminalsCloud();
+      const { terminals: rows, fromLogsFallback } = await fetchTerminalsCloud();
       setTerminals(rows);
+      setTerminalsFallbackNotice(fromLogsFallback);
       setTerminalsLoaded(true);
     } catch (err) {
       setTerminalsError(
@@ -1187,6 +1189,12 @@ export function PanelView({
             <p className="text-sm text-red-400">{terminalsError}</p>
           )}
 
+          {terminalsFallbackNotice && terminals.length > 0 && (
+            <p className="text-xs text-slate-400 bg-slate-950/70 border border-slate-800 rounded-lg px-3.5 py-2.5">
+              Mostrando as catracas detectadas pelos registros de acesso recentes.
+            </p>
+          )}
+
           {terminals.length === 0 ? (
             <div className="py-8 text-center border-t border-slate-800 text-sm text-slate-400">
               Nenhuma catraca sincronizada ainda. Abra o app da catraca, entre
@@ -1209,30 +1217,55 @@ export function PanelView({
                         {term.name}
                       </div>
                       <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2">
-                        <span className="font-mono-tabular">
-                          {term.peopleCount} pessoa(s) em cache
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono-tabular">
-                          Ultima sincronizacao{' '}
-                          {term.lastSyncAt > 0
-                            ? fmtDate(term.lastSyncAt)
-                            : 'Nunca'}
-                        </span>
+                        {terminalsFallbackNotice ? (
+                          <>
+                            <span className="font-mono-tabular">
+                              {term.peopleCount} acesso(s) recente(s)
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono-tabular">
+                              Ultimo registro{' '}
+                              {term.lastSyncAt > 0
+                                ? fmtDate(term.lastSyncAt)
+                                : 'Nunca'}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="font-mono-tabular">
+                              {term.peopleCount} pessoa(s) em cache
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono-tabular">
+                              Ultima sincronizacao{' '}
+                              {term.lastSyncAt > 0
+                                ? fmtDate(term.lastSyncAt)
+                                : 'Nunca'}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void deleteTerminalCloud(term.id).then(() =>
-                        loadTerminals()
-                      )
-                    }
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 text-red-400 hover:border-red-500 hover:bg-red-950/30 transition-colors"
-                  >
-                    Remover
-                  </button>
+                  {!terminalsFallbackNotice && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void deleteTerminalCloud(term.id)
+                          .then(() => loadTerminals())
+                          .catch((err: unknown) =>
+                            setTerminalsError(
+                              err instanceof Error
+                                ? err.message
+                                : 'Erro ao remover catraca.'
+                            )
+                          )
+                      }
+                      className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 text-red-400 hover:border-red-500 hover:bg-red-950/30 transition-colors"
+                    >
+                      Remover
+                    </button>
+                  )}
                 </div>
               ))}
             </div>

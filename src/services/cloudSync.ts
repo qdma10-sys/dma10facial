@@ -89,6 +89,21 @@ export function subscribePeople(
         }
       }
       rows.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+      let maxUpdated = 0;
+      for (const p of rows) {
+        if (p.updatedAt > maxUpdated) maxUpdated = p.updatedAt;
+      }
+      faceStore.replaceAll(
+        rows.map((p) => ({
+          name: p.name,
+          cardNumber: p.cardNumber,
+          embedding: p.embedding,
+          photoDataUrl: p.photoDataUrl,
+          blocked: p.blocked,
+          updatedAt: p.updatedAt,
+        }))
+      );
+      faceStore.setLastSyncAt(maxUpdated || Date.now());
       onData(rows);
     },
     (error) => {
@@ -323,15 +338,16 @@ export async function syncKioskWithCloud(
     }
   }
 
-  // 3. Download people incrementally (only docs changed since lastSyncAt)
-  const lastSync = fullSync ? 0 : faceStore.lastSyncAt();
+  // 3. Download people incrementally (or full download if local cache is empty)
+  const localHasPeople = faceStore.all().length > 0;
+  const lastSync = fullSync || !localHasPeople ? 0 : faceStore.lastSyncAt();
   let downloadedUpdates = 0;
 
   if (lastSync === 0) {
     const q = query(collection(db, 'people'), limit(1000));
     const snap = await getDocs(q);
     const allPeople: StoredPerson[] = [];
-    let maxUpdated = Date.now();
+    let maxUpdated = 0;
 
     for (const d of snap.docs) {
       const p = docToCloudPerson(d.id, d.data(), user.uid);
@@ -348,12 +364,13 @@ export async function syncKioskWithCloud(
       }
     }
     faceStore.replaceAll(allPeople);
-    faceStore.setLastSyncAt(maxUpdated);
+    faceStore.setLastSyncAt(maxUpdated || Date.now());
     downloadedUpdates = allPeople.length;
   } else {
+    const querySince = Math.max(0, lastSync - 300_000);
     const q = query(
       collection(db, 'people'),
-      where('updatedAt', '>', lastSync),
+      where('updatedAt', '>', querySince),
       limit(500)
     );
     const snap = await getDocs(q);
@@ -408,12 +425,17 @@ export async function syncKioskWithCloud(
   };
 }
 
-export async function fetchTerminalsCloud(): Promise<TerminalInfo[]> {
+export interface FetchTerminalsResult {
+  terminals: TerminalInfo[];
+  fromLogsFallback: boolean;
+}
+
+export async function fetchTerminalsCloud(): Promise<FetchTerminalsResult> {
   const path = 'terminals';
   try {
     const q = query(collection(db, path), limit(50));
     const snap = await getDocs(q);
-    return snap.docs
+    const terminals = snap.docs
       .map((d) => {
         const x = d.data();
         return {
@@ -424,17 +446,58 @@ export async function fetchTerminalsCloud(): Promise<TerminalInfo[]> {
         };
       })
       .sort((a, b) => b.lastSyncAt - a.lastSyncAt);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+    return { terminals, fromLogsFallback: false };
+  } catch (err) {
+    console.warn('Sem acesso direto a colecao terminals, usando fallback de logs:', err);
+    try {
+      const logsQ = query(
+        collection(db, 'logs'),
+        orderBy('time', 'desc'),
+        limit(200)
+      );
+      const logsSnap = await getDocs(logsQ);
+      const byTablet = new Map<string, TerminalInfo>();
+      for (const d of logsSnap.docs) {
+        const x = d.data();
+        const tabletName =
+          typeof x.tablet === 'string' && x.tablet.trim()
+            ? x.tablet.trim()
+            : 'Catraca 01';
+        const time = typeof x.time === 'number' ? x.time : toMillis(x.createdAt);
+        const existing = byTablet.get(tabletName);
+        if (!existing) {
+          byTablet.set(tabletName, {
+            id: tabletName,
+            name: tabletName,
+            lastSyncAt: time,
+            peopleCount: 1,
+          });
+        } else {
+          existing.peopleCount += 1;
+          if (time > existing.lastSyncAt) {
+            existing.lastSyncAt = time;
+          }
+        }
+      }
+      return {
+        terminals: Array.from(byTablet.values()).sort(
+          (a, b) => b.lastSyncAt - a.lastSyncAt
+        ),
+        fromLogsFallback: true,
+      };
+    } catch {
+      return { terminals: [], fromLogsFallback: true };
+    }
   }
 }
 
 export async function deleteTerminalCloud(terminalId: string): Promise<void> {
-  const path = `terminals/${terminalId}`;
   try {
     await deleteDoc(doc(db, 'terminals', terminalId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+  } catch {
+    throw new Error(
+      'As regras do Firebase ainda nao permitem remover catracas diretamente.'
+    );
   }
 }
 
