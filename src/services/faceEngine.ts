@@ -158,7 +158,8 @@ export async function detectFacesFromMedia(
 export function captureCompressedPhoto(
   media: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
   mirror = false,
-  maxSize = 240
+  maxSize = 160,
+  quality = 0.55
 ): string | undefined {
   const srcW =
     media instanceof HTMLVideoElement
@@ -191,6 +192,10 @@ export function captureCompressedPhoto(
   }
   ctx.drawImage(media, 0, 0, w, h);
 
-  return canvas.toDataURL('image/jpeg', 0.72);
+  let dataUrl = canvas.toDataURL('image/jpeg', quality);
+  if (dataUrl.length > 14_000) {
+    dataUrl = canvas.toDataURL('image/jpeg', 0.4);
+  }
+  return dataUrl;
 }
 

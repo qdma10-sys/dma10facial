@@ -8,8 +8,33 @@ import { auth } from './firebase';
 import { subscribePeople } from './services/cloudSync';
 import type { CloudPerson } from './types';
 
+function detectAppMode(): { isKioskOnly: boolean; initialView: 'kiosk' | 'panel' } {
+  if (typeof window === 'undefined') {
+    return { isKioskOnly: false, initialView: 'kiosk' };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const path = window.location.pathname.toLowerCase();
+  const isCapacitorNative = Boolean(
+    (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } })
+      .Capacitor?.isNativePlatform?.()
+  );
+  const isKioskOnly =
+    import.meta.env.VITE_APP_MODE === 'kiosk' ||
+    isCapacitorNative ||
+    params.get('modo') === 'catraca' ||
+    path === '/catraca';
+
+  const initialView =
+    !isKioskOnly && (params.get('modo') === 'painel' || path === '/painel')
+      ? 'panel'
+      : 'kiosk';
+
+  return { isKioskOnly, initialView };
+}
+
 function AppContent() {
-  const [view, setView] = useState<'kiosk' | 'panel'>('kiosk');
+  const [{ isKioskOnly, initialView }] = useState(() => detectAppMode());
+  const [view, setView] = useState<'kiosk' | 'panel'>(initialView);
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [cloudPeople, setCloudPeople] = useState<CloudPerson[]>([]);
@@ -27,8 +52,10 @@ function AppContent() {
     return unsub;
   }, []);
 
+  // Only keep real-time listener active when viewing the Web Admin Panel
+  // to avoid unnecessary Firestore reads on the turnstile tablets.
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (isKioskOnly || view !== 'panel' || !authReady || !user) return;
     const unsub = subscribePeople(
       user,
       (people) => {
@@ -40,13 +67,7 @@ function AppContent() {
       }
     );
     return unsub;
-  }, [authReady, user]);
-
-  const cloudStatus = !user
-    ? 'Painel: nao conectado'
-    : cloudError
-      ? 'Painel: erro de sincronizacao'
-      : `Painel: conectado (${cloudPeople.length} pessoas)`;
+  }, [isKioskOnly, view, authReady, user]);
 
   const handlePrimaryAuthAction = async () => {
     if (user) {
@@ -56,9 +77,17 @@ function AppContent() {
     }
   };
 
+  if (isKioskOnly) {
+    return (
+      <div className="h-screen w-screen bg-slate-950 text-slate-100 overflow-hidden">
+        <KioskView user={user} fullscreen />
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
-      {/* Three-Zone Top Bar */}
+      {/* Web Top Bar (shown only in browser mode, hidden in Kiosk/APK) */}
       <header className="h-14 px-4 sm:px-6 bg-slate-950 border-b border-slate-800/90 flex items-center justify-between gap-8 shrink-0">
         <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0">
           Catraca Facial
@@ -88,7 +117,7 @@ function AppContent() {
                 : 'text-slate-400 border-transparent hover:text-slate-200'
             }`}
           >
-            Painel
+            Painel Web
           </button>
         </nav>
 
@@ -105,11 +134,7 @@ function AppContent() {
 
       <main className="flex-1">
         {view === 'kiosk' ? (
-          <KioskView
-            user={user}
-            cloudPeople={cloudPeople}
-            cloudStatus={cloudStatus}
-          />
+          <KioskView user={user} />
         ) : (
           <PanelView
             user={user}

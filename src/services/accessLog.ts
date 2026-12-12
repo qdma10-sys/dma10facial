@@ -20,7 +20,8 @@ function readEntries(): LocalLogEntry[] {
         time: e.time,
         name: e.name,
         event: e.event,
-        tablet: typeof e.tablet === 'string' ? e.tablet : 'Entrada',
+        tablet: typeof e.tablet === 'string' ? e.tablet : 'Catraca 01',
+        synced: e.synced !== false,
       }));
   } catch {
     return [];
@@ -39,17 +40,36 @@ function writeEntries(list: LocalLogEntry[]): void {
 }
 
 export const accessLog = {
-  add(name: string, event: AccessEventType, tablet: string): LocalLogEntry {
+  add(
+    name: string,
+    event: AccessEventType,
+    tablet: string,
+    synced = false
+  ): LocalLogEntry {
     const list = readEntries();
     const entry: LocalLogEntry = {
       time: Date.now(),
       name,
       event,
-      tablet: tablet || 'Entrada',
+      tablet: tablet || 'Catraca 01',
+      synced,
     };
     list.push(entry);
     writeEntries(list);
     return entry;
+  },
+
+  unsynced(): LocalLogEntry[] {
+    return readEntries().filter((e) => e.synced === false);
+  },
+
+  markSynced(times: number[]): void {
+    if (times.length === 0) return;
+    const set = new Set(times);
+    const updated = readEntries().map((e) =>
+      set.has(e.time) ? { ...e, synced: true } : e
+    );
+    writeEntries(updated);
   },
 
   recent(limit = 100): LocalLogEntry[] {

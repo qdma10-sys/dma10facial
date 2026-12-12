@@ -4,12 +4,16 @@ import { signInWithEmailAndPassword, signInWithPopup } from 'firebase/auth';
 import {
   CheckCircle2,
   Download,
+  FileSpreadsheet,
   ImagePlus,
   LogIn,
+  MonitorSmartphone,
+  RefreshCw,
   Search,
   Settings,
   ShieldAlert,
   Trash2,
+  Upload,
   UserPlus,
 } from 'lucide-react';
 import {
@@ -22,8 +26,11 @@ import {
   saveCustomFirebaseConfig,
 } from '../firebase';
 import {
+  batchImportPeopleCloud,
   deletePersonCloud,
+  deleteTerminalCloud,
   fetchLogsCloud,
+  fetchTerminalsCloud,
   purgeOldLogsCloud,
   setPersonBlockedCloud,
   updatePersonDetailsCloud,
@@ -33,7 +40,7 @@ import {
   captureCompressedPhoto,
   detectFacesFromMedia,
 } from '../services/faceEngine';
-import type { CloudLogEntry, CloudPerson } from '../types';
+import type { CloudLogEntry, CloudPerson, TerminalInfo } from '../types';
 import { Modal } from './Modal';
 
 interface PanelViewProps {
@@ -56,13 +63,115 @@ function fmtDate(ms: number): string {
   });
 }
 
+interface ParsedCsvRow {
+  name: string;
+  cardNumber: string;
+  blocked: boolean;
+}
+
+function splitCsvLine(line: string, delimiter: string): string[] {
+  const out: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      out.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  out.push(current.trim());
+  return out;
+}
+
+function parsePeopleCsv(text: string): {
+  rows: ParsedCsvRow[];
+  skipped: number;
+} {
+  const clean = text.replace(/^\uFEFF/, '');
+  const lines = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length === 0) return { rows: [], skipped: 0 };
+
+  const delimiter = lines[0].includes(';') ? ';' : ',';
+  const firstCols = splitCsvLine(lines[0], delimiter).map((c) =>
+    c
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+  );
+
+  const nameAliases = new Set(['nome', 'name', 'aluno', 'usuario', 'pessoa']);
+  const cardAliases = new Set([
+    'carteirinha',
+    'cartao',
+    'matricula',
+    'cardnumber',
+    'card',
+    'numero',
+    'id',
+  ]);
+  const blockedAliases = new Set(['bloqueado', 'blocked', 'status']);
+
+  let nameIdx = firstCols.findIndex((c) => nameAliases.has(c));
+  let cardIdx = firstCols.findIndex((c) => cardAliases.has(c));
+  let blockedIdx = firstCols.findIndex((c) => blockedAliases.has(c));
+
+  const hasHeader = nameIdx !== -1 || cardIdx !== -1;
+  if (!hasHeader) {
+    nameIdx = 0;
+    cardIdx = 1;
+    blockedIdx = 2;
+  } else {
+    if (nameIdx === -1) nameIdx = 0;
+    if (cardIdx === -1) cardIdx = 1;
+  }
+
+  const startLine = hasHeader ? 1 : 0;
+  const deduped = new Map<string, ParsedCsvRow>();
+  let skipped = 0;
+
+  for (let i = startLine; i < lines.length; i++) {
+    const cols = splitCsvLine(lines[i], delimiter);
+    const name = (cols[nameIdx] || '').trim().slice(0, 120);
+    const cardNumber = (cols[cardIdx] || '').trim().slice(0, 60);
+    if (!name || !cardNumber) {
+      skipped++;
+      continue;
+    }
+    const rawBlocked =
+      blockedIdx >= 0 ? (cols[blockedIdx] || '').trim().toLowerCase() : '';
+    const blocked =
+      rawBlocked === 'sim' ||
+      rawBlocked === 's' ||
+      rawBlocked === 'true' ||
+      rawBlocked === '1' ||
+      rawBlocked === 'bloqueado';
+
+    deduped.set(cardNumber.toLowerCase(), { name, cardNumber, blocked });
+  }
+
+  return { rows: Array.from(deduped.values()), skipped };
+}
+
 export function PanelView({
   user,
   authReady,
   cloudPeople,
   cloudError,
 }: PanelViewProps) {
-  const [tab, setTab] = useState<'people' | 'logs'>('people');
+  const [tab, setTab] = useState<'people' | 'logs' | 'terminals'>('people');
   const [email, setEmail] = useState('dma10facial@gmail.com');
   const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState('');
@@ -87,6 +196,15 @@ export function PanelView({
   const [createErr, setCreateErr] = useState('');
   const [creating, setCreating] = useState(false);
 
+  // CSV batch import state
+  const [importOpen, setImportOpen] = useState(false);
+  const [importRows, setImportRows] = useState<ParsedCsvRow[]>([]);
+  const [importSkipped, setImportSkipped] = useState(0);
+  const [importFileName, setImportFileName] = useState('');
+  const [importError, setImportError] = useState('');
+  const [importResult, setImportResult] = useState('');
+  const [importing, setImporting] = useState(false);
+
   // Edit person modal state
   const [editTarget, setEditTarget] = useState<CloudPerson | null>(null);
   const [editName, setEditName] = useState('');
@@ -103,6 +221,7 @@ export function PanelView({
   const [filterEvent, setFilterEvent] = useState<'' | 'LIBERADO' | 'BLOQUEADO'>(
     ''
   );
+  const [filterTablet, setFilterTablet] = useState('');
   const [fetchedLogs, setFetchedLogs] = useState<CloudLogEntry[]>([]);
   const [logsLoaded, setLogsLoaded] = useState(false);
   const [logsLoading, setLogsLoading] = useState(false);
@@ -110,6 +229,12 @@ export function PanelView({
   const [keepDays, setKeepDays] = useState(90);
   const [confirmPurgeOpen, setConfirmPurgeOpen] = useState(false);
   const [purgeNotice, setPurgeNotice] = useState('');
+
+  // Terminals state
+  const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
+  const [terminalsLoaded, setTerminalsLoaded] = useState(false);
+  const [terminalsLoading, setTerminalsLoading] = useState(false);
+  const [terminalsError, setTerminalsError] = useState('');
 
   const handleEmailSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -172,11 +297,31 @@ export function PanelView({
     }
   }, [user, fromDate, toDate]);
 
+  const loadTerminals = useCallback(async () => {
+    if (!user) return;
+    setTerminalsLoading(true);
+    setTerminalsError('');
+    try {
+      const rows = await fetchTerminalsCloud();
+      setTerminals(rows);
+      setTerminalsLoaded(true);
+    } catch (err) {
+      setTerminalsError(
+        err instanceof Error ? err.message : 'Erro ao buscar catracas.'
+      );
+    } finally {
+      setTerminalsLoading(false);
+    }
+  }, [user]);
+
   useEffect(() => {
     if (user && tab === 'logs' && !logsLoaded) {
       void loadLogs();
     }
-  }, [user, tab, logsLoaded, loadLogs]);
+    if (user && tab === 'terminals' && !terminalsLoaded) {
+      void loadTerminals();
+    }
+  }, [user, tab, logsLoaded, loadLogs, terminalsLoaded, loadTerminals]);
 
   const filteredPeople = useMemo(() => {
     const term = searchPeople.trim().toLowerCase();
@@ -188,14 +333,23 @@ export function PanelView({
     );
   }, [cloudPeople, searchPeople]);
 
+  const tabletOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of fetchedLogs) {
+      if (r.tablet) set.add(r.tablet);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [fetchedLogs]);
+
   const filteredLogs = useMemo(() => {
     const term = filterName.trim().toLowerCase();
     return fetchedLogs.filter(
       (r) =>
         (!term || r.name.toLowerCase().includes(term)) &&
-        (!filterEvent || r.event === filterEvent)
+        (!filterEvent || r.event === filterEvent) &&
+        (!filterTablet || r.tablet === filterTablet)
     );
-  }, [fetchedLogs, filterName, filterEvent]);
+  }, [fetchedLogs, filterName, filterEvent, filterTablet]);
 
   const handleAdminPhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -207,7 +361,7 @@ export function PanelView({
     img.src = URL.createObjectURL(file);
     img.onload = async () => {
       try {
-        const compressed = captureCompressedPhoto(img, false, 240);
+        const compressed = captureCompressedPhoto(img, false);
         setNewPhotoUrl(compressed);
         const faces = await detectFacesFromMedia(img);
         if (faces.length > 0) {
@@ -277,6 +431,69 @@ export function PanelView({
       );
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleDownloadCsvTemplate = () => {
+    const csv = [
+      'nome;carteirinha;bloqueado',
+      'Maria Oliveira;1001;nao',
+      'Carlos Santos;1002;nao',
+    ].join('\n');
+    const blob = new Blob([`\ufeff${csv}`], {
+      type: 'text/csv;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'modelo_pessoas_catraca.csv';
+    document.body.append(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportCsvFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportError('');
+    setImportResult('');
+    setImportFileName(file.name);
+    try {
+      const text = await file.text();
+      const parsed = parsePeopleCsv(text);
+      setImportRows(parsed.rows);
+      setImportSkipped(parsed.skipped);
+      if (parsed.rows.length === 0) {
+        setImportError(
+          'Nenhuma linha valida encontrada. Confira as colunas nome e carteirinha.'
+        );
+      }
+    } catch {
+      setImportError('Erro ao ler o arquivo CSV.');
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!user || importRows.length === 0) return;
+    setImporting(true);
+    setImportError('');
+    try {
+      const res = await batchImportPeopleCloud(importRows, cloudPeople);
+      setImportResult(
+        `Concluido: ${res.imported} cadastrado(s), ${res.updated} atualizado(s).`
+      );
+      setImportRows([]);
+      setImportFileName('');
+    } catch (err) {
+      setImportError(
+        err instanceof Error ? err.message : 'Erro ao importar planilha.'
+      );
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -549,6 +766,17 @@ export function PanelView({
           >
             Historico
           </button>
+          <button
+            type="button"
+            onClick={() => setTab('terminals')}
+            className={`px-4 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              tab === 'terminals'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-400 hover:text-slate-100'
+            }`}
+          >
+            Catracas
+          </button>
         </div>
         <span className="text-xs text-slate-400 truncate max-w-xs">
           {user.email} · {activeFirebaseConfig.projectId}
@@ -568,22 +796,39 @@ export function PanelView({
                 catraca, ou anexe uma foto para testes.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setNewName('');
-                setNewCardNumber('');
-                setNewPhotoUrl(undefined);
-                setNewEmbedding([]);
-                setPhotoStatus('');
-                setCreateErr('');
-                setCreateOpen(true);
-              }}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0"
-            >
-              <UserPlus className="w-4 h-4" />
-              Cadastrar pessoa
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setImportRows([]);
+                  setImportSkipped(0);
+                  setImportFileName('');
+                  setImportError('');
+                  setImportResult('');
+                  setImportOpen(true);
+                }}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                Importar planilha
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewName('');
+                  setNewCardNumber('');
+                  setNewPhotoUrl(undefined);
+                  setNewEmbedding([]);
+                  setPhotoStatus('');
+                  setCreateErr('');
+                  setCreateOpen(true);
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                <UserPlus className="w-4 h-4" />
+                Cadastrar pessoa
+              </button>
+            </div>
           </div>
 
           <div className="relative">
@@ -722,7 +967,7 @@ export function PanelView({
               Historico de acessos
             </h2>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
               <div>
                 <label className="block text-xs text-slate-400 mb-1">De</label>
                 <input
@@ -769,6 +1014,23 @@ export function PanelView({
                   <option value="">Todos os eventos</option>
                   <option value="LIBERADO">Liberado</option>
                   <option value="BLOQUEADO">Bloqueado</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  Catraca
+                </label>
+                <select
+                  value={filterTablet}
+                  onChange={(e) => setFilterTablet(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg bg-slate-950 border border-slate-800 text-slate-100 focus:outline-none focus:border-blue-500"
+                >
+                  <option value="">Todas as catracas</option>
+                  {tabletOptions.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
                 </select>
               </div>
               <div className="flex items-center gap-2">
@@ -893,6 +1155,89 @@ export function PanelView({
             </div>
           </section>
         </div>
+      )}
+
+      {/* Terminals / Catracas Tab */}
+      {tab === 'terminals' && (
+        <section className="bg-slate-900 border border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-slate-100">
+                Catracas conectadas
+              </h2>
+              <p className="text-sm text-slate-400">
+                Cada tablet trabalha offline com copia local e sincroniza ao
+                clicar em Atualizar dentro de Administrar.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={terminalsLoading}
+              onClick={() => void loadTerminals()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${terminalsLoading ? 'animate-spin' : ''}`}
+              />
+              {terminalsLoading ? 'Atualizando...' : 'Atualizar lista'}
+            </button>
+          </div>
+
+          {terminalsError && (
+            <p className="text-sm text-red-400">{terminalsError}</p>
+          )}
+
+          {terminals.length === 0 ? (
+            <div className="py-8 text-center border-t border-slate-800 text-sm text-slate-400">
+              Nenhuma catraca sincronizada ainda. Abra o app da catraca, entre
+              em Administrar &gt; Nome da catraca e nuvem, e clique em Atualizar
+              dados.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-800 border-t border-slate-800">
+              {terminals.map((term) => (
+                <div
+                  key={term.id}
+                  className="py-3.5 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-slate-300 shrink-0">
+                      <MonitorSmartphone className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-semibold text-slate-100 truncate">
+                        {term.name}
+                      </div>
+                      <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2">
+                        <span className="font-mono-tabular">
+                          {term.peopleCount} pessoa(s) em cache
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-tabular">
+                          Ultima sincronizacao{' '}
+                          {term.lastSyncAt > 0
+                            ? fmtDate(term.lastSyncAt)
+                            : 'Nunca'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void deleteTerminalCloud(term.id).then(() =>
+                        loadTerminals()
+                      )
+                    }
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 text-red-400 hover:border-red-500 hover:bg-red-950/30 transition-colors"
+                  >
+                    Remover
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       )}
 
       {/* Create Person Modal */}
@@ -1092,6 +1437,125 @@ export function PanelView({
           >
             Apagar
           </button>
+        </div>
+      </Modal>
+
+      {/* CSV Batch Import Modal */}
+      <Modal
+        open={importOpen}
+        title="Importar planilha (CSV)"
+        onClose={() => setImportOpen(false)}
+      >
+        <div className="space-y-4">
+          <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 space-y-2">
+            <p className="font-semibold text-slate-100">
+              Campos necessarios na planilha:
+            </p>
+            <ul className="list-disc pl-4 space-y-1 text-slate-400">
+              <li>
+                <strong className="text-slate-200">nome</strong> (obrigatorio):
+                nome completo da pessoa
+              </li>
+              <li>
+                <strong className="text-slate-200">carteirinha</strong>{' '}
+                (obrigatorio): numero unico usado no Primeiro Acesso
+              </li>
+              <li>
+                <strong className="text-slate-200">bloqueado</strong>{' '}
+                (opcional): <span className="font-mono-tabular">sim</span> ou{' '}
+                <span className="font-mono-tabular">nao</span>
+              </li>
+            </ul>
+            <button
+              type="button"
+              onClick={handleDownloadCsvTemplate}
+              className="inline-flex items-center gap-1.5 mt-1 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-700 text-blue-300 hover:bg-slate-800 transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Baixar modelo CSV pronto
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 cursor-pointer transition-colors">
+              <Upload className="w-4 h-4" />
+              {importFileName ? 'Trocar arquivo CSV' : 'Selecionar arquivo CSV'}
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                className="hidden"
+                onChange={handleImportCsvFile}
+              />
+            </label>
+            {importFileName && (
+              <span className="text-xs text-slate-400 truncate max-w-xs">
+                {importFileName}
+              </span>
+            )}
+          </div>
+
+          {importRows.length > 0 && (
+            <div className="space-y-2">
+              <p className="text-xs font-mono-tabular text-emerald-400">
+                {importRows.length} pessoa(s) pronta(s) para importar
+                {importSkipped > 0
+                  ? ` · ${importSkipped} linha(s) ignorada(s)`
+                  : ''}
+              </p>
+              <div className="max-h-44 overflow-y-auto divide-y divide-slate-800 border border-slate-800 rounded-lg text-xs">
+                {importRows.slice(0, 8).map((r) => (
+                  <div
+                    key={r.cardNumber}
+                    className="px-3 py-2 flex items-center justify-between gap-3"
+                  >
+                    <span className="text-slate-100 font-medium truncate">
+                      {r.name}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono-tabular text-slate-300">
+                        {r.cardNumber}
+                      </span>
+                      {r.blocked && (
+                        <span className="text-red-400">Bloqueado</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {importRows.length > 8 && (
+                  <div className="px-3 py-2 text-slate-400 text-center">
+                    + {importRows.length - 8} pessoa(s)...
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {importError && (
+            <p className="text-sm text-red-400">{importError}</p>
+          )}
+          {importResult && (
+            <p className="text-sm text-emerald-400">{importResult}</p>
+          )}
+
+          <div className="flex justify-end gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => setImportOpen(false)}
+              className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors"
+            >
+              Fechar
+            </button>
+            <button
+              type="button"
+              disabled={importing || importRows.length === 0}
+              onClick={() => void handleConfirmImport()}
+              className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors disabled:opacity-50"
+            >
+              {importing
+                ? 'Importando...'
+                : `Importar ${importRows.length > 0 ? `(${importRows.length})` : ''}`}
+            </button>
+          </div>
         </div>
       </Modal>
     </div>

@@ -4,6 +4,7 @@ import { signInWithEmailAndPassword, signInWithPopup, signOut } from 'firebase/a
 import {
   Camera,
   CheckCircle2,
+  Cpu,
   Eye,
   ImagePlus,
   RefreshCw,
@@ -19,9 +20,10 @@ import { accessLog } from '../services/accessLog';
 import {
   deletePersonCloud,
   findPersonByCardCloud,
-  findPersonInCloud,
+  makePersonDocId,
   renamePersonCloud,
   setPersonBlockedCloud,
+  syncKioskWithCloud,
   uploadLogCloud,
   upsertPersonCloud,
 } from '../services/cloudSync';
@@ -39,7 +41,8 @@ import {
   SIMILARITY_THRESHOLD,
 } from '../services/faceEngine';
 import { faceStore } from '../services/faceStore';
-import type { CloudPerson, DetectedFaceBox, KioskStatus } from '../types';
+import { esp32Service } from '../services/relayTrigger';
+import type { DetectedFaceBox, KioskStatus } from '../types';
 import { Modal } from './Modal';
 
 type AdminModalView =
@@ -53,6 +56,7 @@ type AdminModalView =
   | 'confirmDeletePerson'
   | 'logs'
   | 'connect'
+  | 'esp32'
   | 'changePin'
   | 'confirmClear'
   | 'firstAccessCard'
@@ -77,11 +81,10 @@ interface FirstAccessCandidate {
 
 interface KioskViewProps {
   user: User | null;
-  cloudPeople: CloudPerson[];
-  cloudStatus: string;
+  fullscreen?: boolean;
 }
 
-export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
+export function KioskView({ user, fullscreen = false }: KioskViewProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -108,7 +111,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
   const [firstAccessCandidate, setFirstAccessCandidate] =
     useState<FirstAccessCandidate | null>(null);
 
-  // Admin dialog states
+  // Admin & sync states
   const [modalView, setModalView] = useState<AdminModalView>(null);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
@@ -119,12 +122,29 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
   const [renameError, setRenameError] = useState('');
   const [newPinInput, setNewPinInput] = useState('');
   const [newPinError, setNewPinError] = useState('');
+  const [tabletName, setTabletName] = useState(() => faceStore.tabletName());
   const [tabletInput, setTabletInput] = useState(() => faceStore.tabletName());
   const [connectEmail, setConnectEmail] = useState('dma10facial@gmail.com');
   const [connectPassword, setConnectPassword] = useState('');
   const [connectError, setConnectError] = useState('');
   const [peopleList, setPeopleList] = useState<string[]>(() => faceStore.names());
   const [localLogs, setLocalLogs] = useState(() => accessLog.recent(100));
+  const [lastSyncAt, setLastSyncAt] = useState(() => faceStore.lastSyncAt());
+  const [pendingCount, setPendingCount] = useState(
+    () => faceStore.pendingUploads().length + accessLog.unsynced().length
+  );
+  const [syncing, setSyncing] = useState(false);
+
+  // ESP32 relay settings state
+  const [esp32Enabled, setEsp32Enabled] = useState(
+    () => esp32Service.getConfig().enabled
+  );
+  const [esp32Url, setEsp32Url] = useState(() => esp32Service.getConfig().url);
+  const [esp32Method, setEsp32Method] = useState<'GET' | 'POST'>(
+    () => esp32Service.getConfig().method
+  );
+  const [esp32Testing, setEsp32Testing] = useState(false);
+  const [esp32TestMsg, setEsp32TestMsg] = useState('');
 
   // Mutable refs for real-time recognition loop
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -139,17 +159,21 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
   const holdUntilRef = useRef(0);
   const lastRecognizedRef = useRef<{ name: string; score: string; at: number } | null>(null);
   const lastLogAtRef = useRef<Map<string, number>>(new Map());
+  const lastRelayAtRef = useRef(0);
   const userRef = useRef<User | null>(user);
-  const cloudPeopleRef = useRef<CloudPerson[]>(cloudPeople);
+
+  const refreshSyncStats = useCallback(() => {
+    setPeopleList(faceStore.names());
+    setTabletName(faceStore.tabletName());
+    setLastSyncAt(faceStore.lastSyncAt());
+    setPendingCount(
+      faceStore.pendingUploads().length + accessLog.unsynced().length
+    );
+  }, []);
 
   useEffect(() => {
     userRef.current = user;
   }, [user]);
-
-  useEffect(() => {
-    cloudPeopleRef.current = cloudPeople;
-    setPeopleList(faceStore.names());
-  }, [cloudPeople]);
 
   useEffect(() => {
     registeringRef.current = registeringTarget;
@@ -158,6 +182,42 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
   }, []);
+
+  const handleSyncNow = useCallback(
+    async (fullSync = false) => {
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        showToast('Conecte esta catraca ao painel primeiro');
+        return;
+      }
+      setSyncing(true);
+      try {
+        const summary = await syncKioskWithCloud(
+          currentUser,
+          faceStore.tabletId(),
+          faceStore.tabletName(),
+          fullSync
+        );
+        refreshSyncStats();
+        showToast(
+          `Atualizado: ${summary.uploadedPeople} cadastro(s) e ${summary.uploadedLogs} acesso(s) enviados, ${summary.downloadedUpdates} baixado(s).`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao sincronizar';
+        showToast(msg);
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [refreshSyncStats, showToast]
+  );
+
+  // Only perform an automatic download once when first connected (lastSyncAt === 0)
+  useEffect(() => {
+    if (user && faceStore.lastSyncAt() === 0) {
+      void handleSyncNow(false);
+    }
+  }, [user, handleSyncNow]);
 
   useEffect(() => {
     if (!toastMsg) return;
@@ -285,22 +345,41 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
     [facingMode]
   );
 
-  const logOnce = useCallback((name: string, event: 'LIBERADO' | 'BLOQUEADO') => {
-    const key = `${name}|${event}`;
-    const now = performance.now();
-    const last = lastLogAtRef.current.get(key);
-    if (last === undefined || now - last > 10_000) {
+  const logOnce = useCallback(
+    (name: string, event: 'LIBERADO' | 'BLOQUEADO') => {
+      const key = `${name}|${event}`;
+      const now = performance.now();
       const tablet = faceStore.tabletName();
-      accessLog.add(name, event, tablet);
-      lastLogAtRef.current.set(key, now);
-      const currentUser = userRef.current;
-      if (currentUser) {
-        void uploadLogCloud(currentUser, name, event, tablet).catch((err) => {
-          console.error('Erro ao enviar acesso para a nuvem:', err);
-        });
+
+      if (event === 'LIBERADO' && now - lastRelayAtRef.current > 3_000) {
+        const espCfg = esp32Service.getConfig();
+        if (espCfg.enabled && espCfg.url) {
+          lastRelayAtRef.current = now;
+          void esp32Service.trigger(name, tablet, espCfg);
+        }
       }
-    }
-  }, []);
+
+      const last = lastLogAtRef.current.get(key);
+      if (last === undefined || now - last > 10_000) {
+        const entry = accessLog.add(name, event, tablet, false);
+        lastLogAtRef.current.set(key, now);
+        refreshSyncStats();
+
+        const currentUser = userRef.current;
+        if (currentUser) {
+          void uploadLogCloud(currentUser, name, event, tablet, entry.time)
+            .then(() => {
+              accessLog.markSynced([entry.time]);
+              refreshSyncStats();
+            })
+            .catch((err) => {
+              console.error('Erro ao enviar acesso para a nuvem:', err);
+            });
+        }
+      }
+    },
+    [refreshSyncStats]
+  );
 
   const handleEmbedding = useCallback(
     async (vec: number[]) => {
@@ -320,7 +399,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
           const capturedPhoto =
             pendingPhotoRef.current ||
             (videoEl && videoEl.readyState >= 2
-              ? captureCompressedPhoto(videoEl, facingMode === 'user', 240)
+              ? captureCompressedPhoto(videoEl, facingMode === 'user')
               : undefined);
           pendingPhotoRef.current = undefined;
 
@@ -330,18 +409,17 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
             finalVec,
             localBlocked,
             target.cardNumber,
-            capturedPhoto
+            capturedPhoto,
+            true
           );
-          setPeopleList(faceStore.names());
 
           const currentUser = userRef.current;
+          let syncedImmediately = false;
           if (currentUser) {
-            const existingCloud = findPersonInCloud(
-              cloudPeopleRef.current,
-              target.name,
-              target.cardNumber
-            );
             try {
+              const existingCloud = target.cardNumber
+                ? await findPersonByCardCloud(target.cardNumber, [])
+                : null;
               await upsertPersonCloud(
                 currentUser,
                 target.name,
@@ -351,11 +429,14 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
                 target.cardNumber || existingCloud?.cardNumber,
                 capturedPhoto
               );
+              faceStore.markSynced([target.name]);
+              syncedImmediately = true;
             } catch (err) {
-              console.error('Erro ao salvar pessoa na nuvem:', err);
+              console.error('Salvo localmente para envio no proximo Atualizar:', err);
             }
           }
 
+          refreshSyncStats();
           registeringRef.current = null;
           setRegisteringTarget(null);
           samplesRef.current = [];
@@ -368,7 +449,11 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
             tone: 'green',
           });
           if (target.isFirstAccess) {
-            showToast('Foto e biometria facial salvas no sistema');
+            showToast(
+              syncedImmediately
+                ? 'Foto e biometria enviadas para o painel'
+                : 'Foto salva neste tablet (use Atualizar para enviar)'
+            );
           }
         }
         return;
@@ -427,7 +512,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
         });
       }
     },
-    [facingMode, logOnce, showToast]
+    [facingMode, logOnce, refreshSyncStats, showToast]
   );
 
   // Real-time fast landmark (blink) + periodic embedding recognition loop via offscreen 2D canvas
@@ -592,7 +677,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
         );
         // If registering from a static photo, complete registration or add sample
         if (registeringRef.current) {
-          pendingPhotoRef.current = captureCompressedPhoto(img, false, 240);
+          pendingPhotoRef.current = captureCompressedPhoto(img, false);
           while (samplesRef.current.length < SAMPLES_REQUIRED) {
             await handleEmbedding(biggest.descriptor);
           }
@@ -609,7 +694,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
     };
   };
 
-  // First access handlers
+  // First access handlers (checks local cache first to save Firestore reads)
   const openFirstAccess = () => {
     if (!modelsReady) {
       showToast('Aguarde o carregamento do modelo facial');
@@ -634,8 +719,22 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
     try {
       let candidate: FirstAccessCandidate | null = null;
 
-      if (user) {
-        const cloudMatch = await findPersonByCardCloud(clean, cloudPeople);
+      // 1. Check local tablet cache first (0 Firestore reads)
+      const localMatch = faceStore.findByCardNumber(clean);
+      if (localMatch) {
+        candidate = {
+          id: makePersonDocId(localMatch.name, localMatch.cardNumber),
+          name: localMatch.name,
+          cardNumber: localMatch.cardNumber || clean,
+          blocked: localMatch.blocked,
+          photoDataUrl: localMatch.photoDataUrl,
+          hasEmbedding: localMatch.embedding.length > 0,
+        };
+      }
+
+      // 2. If not cached yet on this tablet, query single record in Firestore (at most 1 read)
+      if (!candidate && user) {
+        const cloudMatch = await findPersonByCardCloud(clean, []);
         if (cloudMatch) {
           candidate = {
             id: cloudMatch.id,
@@ -649,23 +748,10 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
       }
 
       if (!candidate) {
-        const localMatch = faceStore.findByCardNumber(clean);
-        if (localMatch) {
-          candidate = {
-            name: localMatch.name,
-            cardNumber: localMatch.cardNumber || clean,
-            blocked: localMatch.blocked,
-            photoDataUrl: localMatch.photoDataUrl,
-            hasEmbedding: localMatch.embedding.length > 0,
-          };
-        }
-      }
-
-      if (!candidate) {
         setFirstAccessError(
           user
             ? 'Carteirinha nao encontrada no sistema. Procure a administracao.'
-            : 'Carteirinha nao encontrada. Conecte este terminal ao painel ou procure a administracao.'
+            : 'Carteirinha nao encontrada. Conecte este terminal ao painel ou atualize os dados.'
         );
         return;
       }
@@ -738,12 +824,15 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
 
   const handleToggleBlock = async (name: string) => {
     const nextBlocked = !faceStore.isBlocked(name);
+    const localPerson = faceStore.all().find((p) => p.name === name);
     faceStore.setBlocked(name, nextBlocked);
-    setPeopleList(faceStore.names());
+    refreshSyncStats();
     if (user) {
-      const cloudP = findPersonInCloud(cloudPeople, name);
-      if (cloudP) {
-        await setPersonBlockedCloud(cloudP.id, nextBlocked);
+      const personId = makePersonDocId(name, localPerson?.cardNumber);
+      try {
+        await setPersonBlockedCloud(personId, nextBlocked);
+      } catch {
+        // Ignore if doc doesn't exist in cloud yet
       }
     }
     showToast(nextBlocked ? `${name} bloqueado` : `${name} desbloqueado`);
@@ -762,12 +851,15 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
       setRenameError('Esse nome ja existe.');
       return;
     }
+    const localPerson = faceStore.all().find((p) => p.name === selectedPerson);
     faceStore.rename(selectedPerson, trimmed);
-    setPeopleList(faceStore.names());
+    refreshSyncStats();
     if (user) {
-      const cloudP = findPersonInCloud(cloudPeople, selectedPerson);
-      if (cloudP) {
-        await renamePersonCloud(cloudP.id, trimmed);
+      const personId = makePersonDocId(selectedPerson, localPerson?.cardNumber);
+      try {
+        await renamePersonCloud(personId, trimmed);
+      } catch {
+        // Ignore if not synced yet
       }
     }
     setSelectedPerson(trimmed);
@@ -778,12 +870,15 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
   const handleDeletePerson = async () => {
     if (!selectedPerson) return;
     const target = selectedPerson;
+    const localPerson = faceStore.all().find((p) => p.name === target);
     faceStore.remove(target);
-    setPeopleList(faceStore.names());
+    refreshSyncStats();
     if (user) {
-      const cloudP = findPersonInCloud(cloudPeople, target);
-      if (cloudP) {
-        await deletePersonCloud(cloudP.id);
+      const personId = makePersonDocId(target, localPerson?.cardNumber);
+      try {
+        await deletePersonCloud(personId);
+      } catch {
+        // Ignore if not synced yet
       }
     }
     setSelectedPerson(null);
@@ -809,6 +904,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
     e.preventDefault();
     setConnectError('');
     faceStore.setTabletName(tabletInput);
+    refreshSyncStats();
     if (!user) {
       if (!connectEmail.trim() || !connectPassword) {
         setConnectError('Preencha e-mail e senha ou entre com Google.');
@@ -823,14 +919,16 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
         setConnectError(formatAuthError(err));
       }
     } else {
-      showToast('Nome do terminal salvo');
+      showToast('Identificacao da catraca salva');
       setModalView('menu');
+      void handleSyncNow(false);
     }
   };
 
   const handleConnectGoogle = async () => {
     setConnectError('');
     faceStore.setTabletName(tabletInput);
+    refreshSyncStats();
     try {
       await signInWithPopup(auth, googleProvider);
       showToast('Conectado ao painel na nuvem');
@@ -847,7 +945,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
 
   const handleClearAll = () => {
     faceStore.clear();
-    setPeopleList([]);
+    refreshSyncStats();
     setModalView(null);
     setStatus({ text: 'Cadastros apagados', tone: 'neutral' });
     showToast('Todos os cadastros locais foram apagados');
@@ -870,7 +968,11 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
           : ScanFace;
 
   return (
-    <div className="relative w-full h-[calc(100vh-3.5rem)] bg-black overflow-hidden select-none">
+    <div
+      className={`relative w-full ${
+        fullscreen ? 'h-screen' : 'h-[calc(100vh-3.5rem)]'
+      } bg-black overflow-hidden select-none`}
+    >
       {/* Live Camera Feed */}
       <video
         ref={videoRef}
@@ -984,8 +1086,14 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
         </div>
       )}
 
-      {/* Bottom-Right Controls */}
-      <div className="absolute bottom-5 right-5 z-20 flex flex-wrap items-center justify-end gap-2.5">
+      {/* Bottom-Left Discreet Terminal Label */}
+      <div className="absolute bottom-4 left-4 z-20 px-2.5 py-1 rounded-md bg-slate-950/65 border border-slate-800/80 backdrop-blur-sm text-[11px] font-medium text-slate-300/90">
+        {tabletName}
+        {pendingCount > 0 ? ` · ${pendingCount} pendente(s)` : ''}
+      </div>
+
+      {/* Bottom-Right Compact Controls */}
+      <div className="absolute bottom-4 right-4 z-20 flex flex-wrap items-center justify-end gap-1.5">
         {cameraActive && (
           <>
             <button
@@ -993,9 +1101,9 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
               disabled={!modelsReady}
               onClick={() => fileInputRef.current?.click()}
               title="Testar com foto"
-              className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-slate-950/80 hover:bg-slate-900 text-slate-200 border border-slate-700/80 backdrop-blur-md text-sm font-medium transition-colors disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950/75 hover:bg-slate-900 text-slate-200 border border-slate-700/80 backdrop-blur-md text-xs font-medium transition-colors disabled:opacity-50"
             >
-              <ImagePlus className="w-4 h-4" />
+              <ImagePlus className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Foto</span>
             </button>
             <button
@@ -1006,9 +1114,9 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
                 )
               }
               title="Alternar camera"
-              className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-slate-950/80 hover:bg-slate-900 text-slate-200 border border-slate-700/80 backdrop-blur-md text-sm font-medium transition-colors"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950/75 hover:bg-slate-900 text-slate-200 border border-slate-700/80 backdrop-blur-md text-xs font-medium transition-colors"
             >
-              <RefreshCw className="w-4 h-4" />
+              <RefreshCw className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Camera</span>
             </button>
           </>
@@ -1017,25 +1125,25 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
         <button
           type="button"
           onClick={openFirstAccess}
-          className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600/95 hover:bg-blue-500 text-white border border-blue-400/40 backdrop-blur-md text-sm font-semibold shadow-lg transition-colors"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600/90 hover:bg-blue-500 text-white border border-blue-400/40 backdrop-blur-md text-xs font-semibold shadow-md transition-colors"
         >
-          <UserPlus className="w-4 h-4" />
+          <UserPlus className="w-3.5 h-3.5" />
           Primeiro Acesso
         </button>
 
         <button
           type="button"
           onClick={openPinPrompt}
-          className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-white border border-slate-700 backdrop-blur-md text-sm font-semibold shadow-lg transition-colors"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900/85 hover:bg-slate-800 text-slate-100 border border-slate-700 backdrop-blur-md text-xs font-semibold shadow-md transition-colors"
         >
-          <Settings2 className="w-4 h-4" />
+          <Settings2 className="w-3.5 h-3.5" />
           Administrar
         </button>
       </div>
 
       {/* Model error notice */}
       {modelError && (
-        <div className="absolute bottom-5 left-5 z-20 px-4 py-2.5 rounded-lg bg-red-950/90 border border-red-800 text-red-200 text-sm">
+        <div className="absolute bottom-12 left-4 z-20 px-3 py-2 rounded-lg bg-red-950/90 border border-red-800 text-red-200 text-xs">
           Erro ao carregar modelo facial: {modelError}
         </div>
       )}
@@ -1088,83 +1196,135 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
       {/* Modal 2: Admin Menu */}
       <Modal
         open={modalView === 'menu'}
-        title={`Administrar · ${cloudStatus}`}
+        title={`${tabletName} · ${user ? 'Nuvem conectada' : 'Offline'}`}
         onClose={() => setModalView(null)}
       >
-        <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg overflow-hidden">
+        <div className="space-y-3">
           <button
             type="button"
-            onClick={() => {
-              if (!modelsReady) {
-                showToast('Modelo nao carregado');
-                return;
-              }
-              setNameInput('');
-              setNameError('');
-              setModalView('registerName');
-            }}
-            className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors"
+            disabled={syncing}
+            onClick={() => void handleSyncNow(false)}
+            className="w-full px-4 py-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-left transition-colors disabled:opacity-60 flex items-center justify-between gap-3"
           >
-            Cadastrar pessoa
+            <div>
+              <div className="text-sm font-semibold flex items-center gap-2">
+                <RefreshCw
+                  className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`}
+                />
+                {syncing
+                  ? 'Atualizando dados...'
+                  : 'Atualizar dados (baixar e enviar)'}
+              </div>
+              <div className="text-xs text-blue-100/85 mt-0.5">
+                {lastSyncAt > 0
+                  ? `Ultima atualizacao: ${new Date(lastSyncAt).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`
+                  : 'Ainda nao atualizado com a nuvem'}
+              </div>
+            </div>
+            {pendingCount > 0 && (
+              <span className="text-xs font-mono-tabular bg-blue-950/70 px-2.5 py-1 rounded-md shrink-0">
+                {pendingCount} pendente(s)
+              </span>
+            )}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setPeopleList(faceStore.names());
-              setModalView('people');
-            }}
-            className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors flex items-center justify-between"
-          >
-            <span>Pessoas cadastradas</span>
-            <span className="text-xs font-mono-tabular text-slate-400">
-              {peopleList.length}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setLocalLogs(accessLog.recent(100));
-              setModalView('logs');
-            }}
-            className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors"
-          >
-            Historico de acessos
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setTabletInput(faceStore.tabletName());
-              setConnectError('');
-              setModalView('connect');
-            }}
-            className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors"
-          >
-            Conectar ao painel
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setNewPinInput('');
-              setNewPinError('');
-              setModalView('changePin');
-            }}
-            className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors"
-          >
-            Trocar senha
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              if (user) {
-                showToast('Apagar todos: use o painel na internet');
-                return;
-              }
-              setModalView('confirmClear');
-            }}
-            className="w-full text-left px-4 py-3 text-sm font-medium text-red-400 hover:bg-slate-800/80 transition-colors"
-          >
-            Apagar todos os cadastros
-          </button>
+
+          <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg overflow-hidden">
+            <button
+              type="button"
+              onClick={() => {
+                if (!modelsReady) {
+                  showToast('Modelo nao carregado');
+                  return;
+                }
+                setNameInput('');
+                setNameError('');
+                setModalView('registerName');
+              }}
+              className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors"
+            >
+              Cadastrar pessoa
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPeopleList(faceStore.names());
+                setModalView('people');
+              }}
+              className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors flex items-center justify-between"
+            >
+              <span>Pessoas cadastradas</span>
+              <span className="text-xs font-mono-tabular text-slate-400">
+                {peopleList.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setLocalLogs(accessLog.recent(100));
+                setModalView('logs');
+              }}
+              className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors"
+            >
+              Historico de acessos
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTabletInput(faceStore.tabletName());
+                setConnectError('');
+                setModalView('connect');
+              }}
+              className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors flex items-center justify-between"
+            >
+              <span>Nome da catraca e nuvem</span>
+              <span className="text-xs text-slate-400">{tabletName}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const cfg = esp32Service.getConfig();
+                setEsp32Enabled(cfg.enabled);
+                setEsp32Url(cfg.url);
+                setEsp32Method(cfg.method);
+                setEsp32TestMsg('');
+                setModalView('esp32');
+              }}
+              className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors flex items-center justify-between"
+            >
+              <span>Acionamento ESP32 (Rele)</span>
+              <span
+                className={`text-xs ${
+                  esp32Enabled ? 'text-emerald-400' : 'text-slate-400'
+                }`}
+              >
+                {esp32Enabled ? 'Ativo' : 'Desativado'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setNewPinInput('');
+                setNewPinError('');
+                setModalView('changePin');
+              }}
+              className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors"
+            >
+              Trocar senha
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (user) {
+                  showToast('Apagar todos: use o painel web');
+                  return;
+                }
+                setModalView('confirmClear');
+              }}
+              className="w-full text-left px-4 py-3 text-sm font-medium text-red-400 hover:bg-slate-800/80 transition-colors"
+            >
+              Apagar todos os cadastros
+            </button>
+          </div>
         </div>
       </Modal>
 
@@ -1312,18 +1472,13 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
                   const localPerson = faceStore
                     .all()
                     .find((p) => p.name === selectedPerson);
-                  const cloudMatch = findPersonInCloud(
-                    cloudPeople,
-                    selectedPerson,
-                    localPerson?.cardNumber
-                  );
                   startRegistration({
                     name: selectedPerson,
-                    cardNumber:
-                      localPerson?.cardNumber || cloudMatch?.cardNumber || '',
-                    blocked:
-                      localPerson?.blocked ?? cloudMatch?.blocked ?? false,
-                    existingId: cloudMatch?.id,
+                    cardNumber: localPerson?.cardNumber || '',
+                    blocked: localPerson?.blocked ?? false,
+                    existingId: localPerson?.cardNumber
+                      ? makePersonDocId(selectedPerson, localPerson.cardNumber)
+                      : undefined,
                   });
                 }}
                 className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors"
@@ -1478,10 +1633,10 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
         </div>
       </Modal>
 
-      {/* Modal 9: Connect to Cloud Panel */}
+      {/* Modal 9: Terminal Identification & Cloud Connection */}
       <Modal
         open={modalView === 'connect'}
-        title="Conectar ao painel"
+        title="Nome da catraca e nuvem"
         onClose={() => setModalView('menu')}
         maxWidth="max-w-sm"
       >
@@ -1491,7 +1646,7 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
               htmlFor="tablet-name"
               className="block text-sm text-slate-300 font-medium"
             >
-              Nome deste terminal (ex: Entrada)
+              Nome ou numero desta catraca
             </label>
             <input
               id="tablet-name"
@@ -1499,17 +1654,28 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
               maxLength={80}
               value={tabletInput}
               onChange={(e) => setTabletInput(e.target.value)}
-              placeholder="Entrada"
+              placeholder="Ex: Catraca 01 - Recepcao"
               className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
             />
           </div>
 
           {user ? (
-            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 space-y-1">
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 space-y-2">
               <p className="font-medium text-emerald-400">
-                Sincronizado com Firebase
+                Conectado ao Firebase
               </p>
               <p className="truncate text-slate-400">{user.email}</p>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={() => {
+                  setModalView('menu');
+                  void handleSyncNow(true);
+                }}
+                className="w-full mt-1 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors disabled:opacity-50"
+              >
+                Forcar sincronizacao completa
+              </button>
             </div>
           ) : (
             <div className="space-y-3">
@@ -1787,6 +1953,128 @@ export function KioskView({ user, cloudPeople, cloudStatus }: KioskViewProps) {
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* Modal 14: ESP32 Relay Integration */}
+      <Modal
+        open={modalView === 'esp32'}
+        title="Acionamento ESP32 (Rele)"
+        onClose={() => setModalView('menu')}
+        maxWidth="max-w-sm"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            esp32Service.saveConfig({
+              enabled: esp32Enabled,
+              url: esp32Url,
+              method: esp32Method,
+            });
+            showToast(
+              esp32Enabled
+                ? 'Acionamento ESP32 ativado'
+                : 'Configuracao ESP32 salva'
+            );
+            setModalView('menu');
+          }}
+          className="space-y-4"
+        >
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Quando um rosto for <strong className="text-slate-200">LIBERADO</strong>,
+            este tablet envia um pulso HTTP na rede Wi-Fi local para o ESP32
+            abrir a catraca.
+          </p>
+
+          <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-slate-950 border border-slate-800 cursor-pointer">
+            <span className="text-sm font-medium text-slate-100 flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-blue-400" />
+              Ativar disparo automatico
+            </span>
+            <input
+              type="checkbox"
+              checked={esp32Enabled}
+              onChange={(e) => setEsp32Enabled(e.target.checked)}
+              className="w-4 h-4 accent-blue-600"
+            />
+          </label>
+
+          <div className="space-y-1.5">
+            <label
+              htmlFor="esp32-url"
+              className="block text-xs text-slate-400"
+            >
+              Endereco HTTP do ESP32
+            </label>
+            <input
+              id="esp32-url"
+              type="url"
+              value={esp32Url}
+              onChange={(e) => setEsp32Url(e.target.value)}
+              placeholder="http://192.168.1.50/liberar"
+              className="w-full px-3.5 py-2.5 text-sm font-mono-tabular rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label
+              htmlFor="esp32-method"
+              className="block text-xs text-slate-400"
+            >
+              Metodo HTTP
+            </label>
+            <select
+              id="esp32-method"
+              value={esp32Method}
+              onChange={(e) =>
+                setEsp32Method(e.target.value === 'POST' ? 'POST' : 'GET')
+              }
+              className="w-full px-3.5 py-2 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+            >
+              <option value="GET">GET (padrao ESP32 WebServer)</option>
+              <option value="POST">POST JSON</option>
+            </select>
+          </div>
+
+          <div className="space-y-2">
+            <button
+              type="button"
+              disabled={esp32Testing}
+              onClick={async () => {
+                setEsp32Testing(true);
+                setEsp32TestMsg('Enviando pulso de teste...');
+                const res = await esp32Service.trigger('Teste', tabletName, {
+                  enabled: true,
+                  url: esp32Url,
+                  method: esp32Method,
+                });
+                setEsp32TestMsg(res.message);
+                setEsp32Testing(false);
+              }}
+              className="w-full px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors disabled:opacity-50"
+            >
+              {esp32Testing ? 'Testando...' : 'Testar pulso agora'}
+            </button>
+            {esp32TestMsg && (
+              <p className="text-xs text-slate-300">{esp32TestMsg}</p>
+            )}
+          </div>
+
+          <div className="flex justify-end gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => setModalView('menu')}
+              className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors"
+            >
+              Salvar
+            </button>
+          </div>
+        </form>
       </Modal>
     </div>
   );

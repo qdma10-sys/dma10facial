@@ -24,7 +24,9 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Install dependencies and build web app
+      - name: Install dependencies and build kiosk app
+        env:
+          VITE_APP_MODE: kiosk
         run: |
           npm install
           npm run build
@@ -44,8 +46,11 @@ jobs:
             ].filter(line => !xml.includes(line)).join("\n    ");
             if (perms) {
               xml = xml.replace("<application", perms + "\n\n    <application");
-              fs.writeFileSync(p, xml);
             }
+            if (!xml.includes("android:usesCleartextTraffic")) {
+              xml = xml.replace("<application", "<application android:usesCleartextTraffic=\"true\"");
+            }
+            fs.writeFileSync(p, xml);
           '
           npx cap sync android
 

@@ -7,6 +7,8 @@ export interface StoredPerson {
   photoDataUrl?: string;
   blocked: boolean;
   updatedAt: number;
+  pendingSync?: boolean;
+  deleted?: boolean;
 }
 
 export interface CloudPerson extends StoredPerson {
@@ -19,11 +21,19 @@ export interface LocalLogEntry {
   name: string;
   event: AccessEventType;
   tablet: string;
+  synced?: boolean;
 }
 
 export interface CloudLogEntry extends LocalLogEntry {
   id: string;
   ownerId: string;
+}
+
+export interface TerminalInfo {
+  id: string;
+  name: string;
+  lastSyncAt: number;
+  peopleCount: number;
 }
 
 export type StatusTone = 'neutral' | 'green' | 'red' | 'blue';
