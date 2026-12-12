@@ -1,0 +1,40 @@
+export type AccessEventType = 'LIBERADO' | 'BLOQUEADO';
+
+export interface StoredPerson {
+  name: string;
+  embedding: number[];
+  blocked: boolean;
+  updatedAt: number;
+}
+
+export interface CloudPerson extends StoredPerson {
+  id: string;
+  ownerId: string;
+}
+
+export interface LocalLogEntry {
+  time: number;
+  name: string;
+  event: AccessEventType;
+  tablet: string;
+}
+
+export interface CloudLogEntry extends LocalLogEntry {
+  id: string;
+  ownerId: string;
+}
+
+export type StatusTone = 'neutral' | 'green' | 'red' | 'blue';
+
+export interface KioskStatus {
+  text: string;
+  tone: StatusTone;
+}
+
+export interface DetectedFaceBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  ear?: number;
+}

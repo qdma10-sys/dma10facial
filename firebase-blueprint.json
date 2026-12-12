@@ -1,0 +1,98 @@
+{
+  "entities": {
+    "Person": {
+      "title": "Person",
+      "description": "Registered person with facial embedding vector and turnstile block status.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Display name of the registered person.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "embedding": {
+          "type": "array",
+          "description": "Normalized facial embedding vector (128 or 512 floats)."
+        },
+        "blocked": {
+          "type": "boolean",
+          "description": "Whether turnstile access is currently blocked for this person."
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the Firebase user who owns this turnstile workspace.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the person was first registered."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the person record was last modified."
+        }
+      },
+      "required": ["name", "embedding", "blocked", "ownerId", "createdAt", "updatedAt"]
+    },
+    "AccessLog": {
+      "title": "AccessLog",
+      "description": "Turnstile access attempt record (granted or blocked).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Name of the recognized person.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "event": {
+          "type": "string",
+          "enum": ["LIBERADO", "BLOQUEADO"],
+          "description": "Turnstile access decision event."
+        },
+        "tablet": {
+          "type": "string",
+          "description": "Identifier name of the terminal/tablet that recorded the access.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "time": {
+          "type": "number",
+          "description": "Epoch milliseconds of the access event."
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the Firebase user who owns this turnstile workspace.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the log entry was written."
+        }
+      },
+      "required": ["name", "event", "tablet", "time", "ownerId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/people/{personId}": {
+      "schema": {
+        "$ref": "#/entities/Person"
+      },
+      "description": "Registered facial profiles synchronized between kiosk terminals and the management panel."
+    },
+    "/logs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/AccessLog"
+      },
+      "description": "Turnstile access event history filtered by workspace owner, date range, person, and event type."
+    }
+  }
+}

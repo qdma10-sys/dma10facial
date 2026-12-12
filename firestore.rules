@@ -1,0 +1,119 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && request.auth.token.email == 'qdma10@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidPerson(data) {
+      return data.keys().hasAll(['name', 'embedding', 'blocked', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'embedding', 'blocked', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.embedding is list && data.embedding.size() >= 64 && data.embedding.size() <= 512
+        && data.embedding[0] is number
+        && data.blocked is bool
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccessLog(data) {
+      return data.keys().hasAll(['name', 'event', 'tablet', 'time', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['name', 'event', 'tablet', 'time', 'ownerId', 'createdAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.event is string && (data.event == 'LIBERADO' || data.event == 'BLOQUEADO')
+        && data.tablet is string && data.tablet.size() >= 1 && data.tablet.size() <= 80
+        && data.time is number && data.time > 0
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    // 4. Collection: /people/{personId}
+    match /people/{personId} {
+      allow get: if isVerified() && isValidId(personId) && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+
+      allow list: if isVerified() && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isVerified()
+        && isValidId(personId)
+        && isValidPerson(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(personId)
+        && isValidPerson(incoming())
+        && (existing().ownerId == request.auth.uid || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['blocked', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['embedding', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'embedding', 'blocked', 'updatedAt'])
+        );
+
+      allow delete: if isVerified() && isValidId(personId) && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+    }
+
+    // 5. Collection: /logs/{logId}
+    match /logs/{logId} {
+      allow get: if isVerified() && isValidId(logId) && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+
+      allow list: if isVerified() && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isVerified()
+        && isValidId(logId)
+        && isValidAccessLog(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerified() && isValidId(logId) && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+    }
+  }
+}

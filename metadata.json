@@ -1,0 +1,7 @@
+{
+  "name": "Catraca Facial",
+  "description": "Controle de acesso por reconhecimento facial com deteccao de piscada e painel administrativo sincronizado com Firebase.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}
