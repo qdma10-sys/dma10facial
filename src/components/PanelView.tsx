@@ -7,7 +7,10 @@ import {
   FileSpreadsheet,
   ImagePlus,
   LogIn,
+  MapPin,
   MonitorSmartphone,
+  Pencil,
+  Plus,
   RefreshCw,
   Search,
   Settings,
@@ -32,6 +35,7 @@ import {
   fetchLogsCloud,
   fetchTerminalsCloud,
   purgeOldLogsCloud,
+  saveTerminalCloud,
   setPersonBlockedCloud,
   updatePersonDetailsCloud,
   upsertPersonCloud,
@@ -42,6 +46,9 @@ import {
 } from '../services/faceEngine';
 import type { CloudLogEntry, CloudPerson, TerminalInfo } from '../types';
 import { Modal } from './Modal';
+
+const KIOSK_CONFIRM_EMAIL = 'catraca@dma10facial.com.br';
+const DEFAULT_LISTS = ['Geral', 'Alunos', 'Funcionarios', 'Visitantes'];
 
 interface PanelViewProps {
   user: User | null;
@@ -66,6 +73,7 @@ function fmtDate(ms: number): string {
 interface ParsedCsvRow {
   name: string;
   cardNumber: string;
+  listName: string;
   blocked: boolean;
 }
 
@@ -123,15 +131,25 @@ function parsePeopleCsv(text: string): {
     'id',
   ]);
   const blockedAliases = new Set(['bloqueado', 'blocked', 'status']);
+  const listAliases = new Set([
+    'lista',
+    'list',
+    'listname',
+    'grupo',
+    'turma',
+    'categoria',
+  ]);
 
   let nameIdx = firstCols.findIndex((c) => nameAliases.has(c));
   let cardIdx = firstCols.findIndex((c) => cardAliases.has(c));
+  let listIdx = firstCols.findIndex((c) => listAliases.has(c));
   let blockedIdx = firstCols.findIndex((c) => blockedAliases.has(c));
 
   const hasHeader = nameIdx !== -1 || cardIdx !== -1;
   if (!hasHeader) {
     nameIdx = 0;
     cardIdx = 1;
+    listIdx = -1;
     blockedIdx = 2;
   } else {
     if (nameIdx === -1) nameIdx = 0;
@@ -150,6 +168,10 @@ function parsePeopleCsv(text: string): {
       skipped++;
       continue;
     }
+    const listName =
+      listIdx >= 0 && (cols[listIdx] || '').trim()
+        ? (cols[listIdx] || '').trim().slice(0, 60)
+        : 'Geral';
     const rawBlocked =
       blockedIdx >= 0 ? (cols[blockedIdx] || '').trim().toLowerCase() : '';
     const blocked =
@@ -159,7 +181,12 @@ function parsePeopleCsv(text: string): {
       rawBlocked === '1' ||
       rawBlocked === 'bloqueado';
 
-    deduped.set(cardNumber.toLowerCase(), { name, cardNumber, blocked });
+    deduped.set(cardNumber.toLowerCase(), {
+      name,
+      cardNumber,
+      listName,
+      blocked,
+    });
   }
 
   return { rows: Array.from(deduped.values()), skipped };
@@ -190,6 +217,7 @@ export function PanelView({
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [newCardNumber, setNewCardNumber] = useState('');
+  const [newListName, setNewListName] = useState('Geral');
   const [newPhotoUrl, setNewPhotoUrl] = useState<string | undefined>(undefined);
   const [newEmbedding, setNewEmbedding] = useState<number[]>([]);
   const [photoStatus, setPhotoStatus] = useState('');
@@ -209,6 +237,7 @@ export function PanelView({
   const [editTarget, setEditTarget] = useState<CloudPerson | null>(null);
   const [editName, setEditName] = useState('');
   const [editCard, setEditCard] = useState('');
+  const [editListName, setEditListName] = useState('Geral');
   const [editErr, setEditErr] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<CloudPerson | null>(null);
 
@@ -236,6 +265,22 @@ export function PanelView({
   const [terminalsLoading, setTerminalsLoading] = useState(false);
   const [terminalsError, setTerminalsError] = useState('');
   const [terminalsFallbackNotice, setTerminalsFallbackNotice] = useState(false);
+
+  // Create / Edit / Delete terminal modal state
+  const [terminalModalOpen, setTerminalModalOpen] = useState(false);
+  const [editingTerminalId, setEditingTerminalId] = useState<string | undefined>(
+    undefined
+  );
+  const [termNumber, setTermNumber] = useState('01');
+  const [termName, setTermName] = useState('Catraca 01');
+  const [termLocation, setTermLocation] = useState('');
+  const [termListName, setTermListName] = useState('Todas');
+  const [termCustomList, setTermCustomList] = useState('');
+  const [termFormError, setTermFormError] = useState('');
+  const [savingTerminal, setSavingTerminal] = useState(false);
+  const [deleteTerminalTarget, setDeleteTerminalTarget] =
+    useState<TerminalInfo | null>(null);
+  const [deletingTerminal, setDeletingTerminal] = useState(false);
 
   const handleEmailSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -325,13 +370,29 @@ export function PanelView({
     }
   }, [user, tab, logsLoaded, loadLogs, terminalsLoaded, loadTerminals]);
 
+  const availableLists = useMemo(() => {
+    const set = new Set<string>(DEFAULT_LISTS);
+    for (const p of cloudPeople) {
+      if (p.listName && p.listName.trim()) {
+        set.add(p.listName.trim());
+      }
+    }
+    for (const t of terminals) {
+      if (t.listName && t.listName.trim() && t.listName !== 'Todas') {
+        set.add(t.listName.trim());
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [cloudPeople, terminals]);
+
   const filteredPeople = useMemo(() => {
     const term = searchPeople.trim().toLowerCase();
     if (!term) return cloudPeople;
     return cloudPeople.filter(
       (p) =>
         p.name.toLowerCase().includes(term) ||
-        p.cardNumber.toLowerCase().includes(term)
+        p.cardNumber.toLowerCase().includes(term) ||
+        (p.listName || '').toLowerCase().includes(term)
     );
   }, [cloudPeople, searchPeople]);
 
@@ -352,6 +413,111 @@ export function PanelView({
         (!filterTablet || r.tablet === filterTablet)
     );
   }, [fetchedLogs, filterName, filterEvent, filterTablet]);
+
+  const openCreateTerminalModal = () => {
+    const numericMax = terminals.reduce((max, t) => {
+      const n = Number.parseInt(t.number, 10);
+      return Number.isFinite(n) && n > max ? n : max;
+    }, 0);
+    const nextNum = String(numericMax + 1).padStart(2, '0');
+    setEditingTerminalId(undefined);
+    setTermNumber(nextNum);
+    setTermName(`Catraca ${nextNum}`);
+    setTermLocation('');
+    setTermListName('Todas');
+    setTermCustomList('');
+    setTermFormError('');
+    setTerminalModalOpen(true);
+  };
+
+  const openEditTerminalModal = (term: TerminalInfo) => {
+    setEditingTerminalId(term.id);
+    setTermNumber(term.number);
+    setTermName(term.name);
+    setTermLocation(term.location);
+    const listVal = term.listName || 'Todas';
+    if (listVal !== 'Todas' && !availableLists.includes(listVal)) {
+      setTermListName('__custom__');
+      setTermCustomList(listVal);
+    } else {
+      setTermListName(listVal);
+      setTermCustomList('');
+    }
+    setTermFormError('');
+    setTerminalModalOpen(true);
+  };
+
+  const handleSaveTerminal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanNum = termNumber.trim();
+    const cleanName = termName.trim();
+    const cleanLocation = termLocation.trim();
+    const chosenList =
+      termListName === '__custom__'
+        ? termCustomList.trim() || 'Todas'
+        : termListName;
+
+    if (!cleanNum) {
+      setTermFormError('Informe o numero da catraca.');
+      return;
+    }
+    if (!cleanName) {
+      setTermFormError('Informe o nome da catraca.');
+      return;
+    }
+    if (!cleanLocation) {
+      setTermFormError('Informe o local da catraca.');
+      return;
+    }
+    if (
+      terminals.some(
+        (t) =>
+          t.id !== editingTerminalId &&
+          t.number.trim().toLowerCase() === cleanNum.toLowerCase()
+      )
+    ) {
+      setTermFormError('Ja existe outra catraca com esse numero.');
+      return;
+    }
+
+    setTermFormError('');
+    setSavingTerminal(true);
+    try {
+      await saveTerminalCloud({
+        id: editingTerminalId,
+        number: cleanNum,
+        name: cleanName,
+        location: cleanLocation,
+        listName: chosenList,
+      });
+      setTerminalModalOpen(false);
+      await loadTerminals();
+    } catch (err) {
+      setTermFormError(
+        err instanceof Error ? err.message : 'Erro ao salvar catraca.'
+      );
+    } finally {
+      setSavingTerminal(false);
+    }
+  };
+
+  const handleConfirmDeleteTerminal = async () => {
+    if (!deleteTerminalTarget) return;
+    setDeletingTerminal(true);
+    setTerminalsError('');
+    try {
+      await deleteTerminalCloud(deleteTerminalTarget);
+      setDeleteTerminalTarget(null);
+      await loadTerminals();
+    } catch (err) {
+      setTerminalsError(
+        err instanceof Error ? err.message : 'Erro ao excluir catraca.'
+      );
+      setDeleteTerminalTarget(null);
+    } finally {
+      setDeletingTerminal(false);
+    }
+  };
 
   const handleAdminPhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -419,11 +585,13 @@ export function PanelView({
         false,
         undefined,
         cleanCard,
-        newPhotoUrl
+        newPhotoUrl,
+        newListName.trim() || 'Geral'
       );
       setCreateOpen(false);
       setNewName('');
       setNewCardNumber('');
+      setNewListName('Geral');
       setNewPhotoUrl(undefined);
       setNewEmbedding([]);
       setPhotoStatus('');
@@ -438,9 +606,9 @@ export function PanelView({
 
   const handleDownloadCsvTemplate = () => {
     const csv = [
-      'nome;carteirinha;bloqueado',
-      'Maria Oliveira;1001;nao',
-      'Carlos Santos;1002;nao',
+      'nome;carteirinha;lista;bloqueado',
+      'Maria Oliveira;1001;Geral;nao',
+      'Carlos Santos;1002;Alunos;nao',
     ].join('\n');
     const blob = new Blob([`\ufeff${csv}`], {
       type: 'text/csv;charset=utf-8',
@@ -532,7 +700,12 @@ export function PanelView({
       return;
     }
     try {
-      await updatePersonDetailsCloud(editTarget.id, trimmedName, trimmedCard);
+      await updatePersonDetailsCloud(
+        editTarget.id,
+        trimmedName,
+        trimmedCard,
+        editListName.trim() || 'Geral'
+      );
       setEditTarget(null);
     } catch (err) {
       setEditErr(err instanceof Error ? err.message : 'Erro ao atualizar.');
@@ -780,8 +953,9 @@ export function PanelView({
             Catracas
           </button>
         </div>
-        <span className="text-xs text-slate-400 truncate max-w-xs">
-          {user.email} · {activeFirebaseConfig.projectId}
+        <span className="text-xs text-slate-400 truncate max-w-sm">
+          {tab === 'terminals' ? KIOSK_CONFIRM_EMAIL : user.email} ·{' '}
+          {activeFirebaseConfig.projectId}
         </span>
       </div>
 
@@ -819,6 +993,7 @@ export function PanelView({
                 onClick={() => {
                   setNewName('');
                   setNewCardNumber('');
+                  setNewListName('Geral');
                   setNewPhotoUrl(undefined);
                   setNewEmbedding([]);
                   setPhotoStatus('');
@@ -909,6 +1084,8 @@ export function PanelView({
                           {person.blocked ? 'Bloqueado' : 'Ativo'}
                         </span>
                         <span aria-hidden="true">·</span>
+                        <span>Lista: {person.listName || 'Geral'}</span>
+                        <span aria-hidden="true">·</span>
                         <span>
                           {person.embedding.length > 0
                             ? 'Biometria cadastrada'
@@ -940,6 +1117,7 @@ export function PanelView({
                         setEditTarget(person);
                         setEditName(person.name);
                         setEditCard(person.cardNumber);
+                        setEditListName(person.listName || 'Geral');
                         setEditErr('');
                       }}
                       className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:border-blue-500 hover:bg-slate-800 transition-colors whitespace-nowrap"
@@ -1165,24 +1343,38 @@ export function PanelView({
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="space-y-1">
               <h2 className="text-lg font-semibold text-slate-100">
-                Catracas conectadas
+                Catracas configuradas
               </h2>
               <p className="text-sm text-slate-400">
-                Cada tablet trabalha offline com copia local e sincroniza ao
-                clicar em Atualizar dentro de Administrar.
+                Crie cada catraca com numero, nome, local e lista de cadastro.
+                Na catraca, confirme com o e-mail{' '}
+                <span className="font-mono-tabular text-slate-200">
+                  {KIOSK_CONFIRM_EMAIL}
+                </span>
+                .
               </p>
             </div>
-            <button
-              type="button"
-              disabled={terminalsLoading}
-              onClick={() => void loadTerminals()}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors disabled:opacity-50 whitespace-nowrap"
-            >
-              <RefreshCw
-                className={`w-4 h-4 ${terminalsLoading ? 'animate-spin' : ''}`}
-              />
-              {terminalsLoading ? 'Atualizando...' : 'Atualizar lista'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={terminalsLoading}
+                onClick={() => void loadTerminals()}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${terminalsLoading ? 'animate-spin' : ''}`}
+                />
+                {terminalsLoading ? 'Atualizando...' : 'Atualizar lista'}
+              </button>
+              <button
+                type="button"
+                onClick={openCreateTerminalModal}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                Criar catraca
+              </button>
+            </div>
           </div>
 
           {terminalsError && (
@@ -1191,15 +1383,15 @@ export function PanelView({
 
           {terminalsFallbackNotice && terminals.length > 0 && (
             <p className="text-xs text-slate-400 bg-slate-950/70 border border-slate-800 rounded-lg px-3.5 py-2.5">
-              Mostrando as catracas detectadas pelos registros de acesso recentes.
+              Mostrando catracas detectadas pelos acessos recentes. Clique em
+              Editar ou Criar catraca para definir numero, local e lista.
             </p>
           )}
 
           {terminals.length === 0 ? (
             <div className="py-8 text-center border-t border-slate-800 text-sm text-slate-400">
-              Nenhuma catraca sincronizada ainda. Abra o app da catraca, entre
-              em Administrar &gt; Nome da catraca e nuvem, e clique em Atualizar
-              dados.
+              Nenhuma catraca criada ainda. Clique em Criar catraca para definir
+              o numero, local e lista de cadastro.
             </div>
           ) : (
             <div className="divide-y divide-slate-800 border-t border-slate-800">
@@ -1208,64 +1400,71 @@ export function PanelView({
                   key={term.id}
                   className="py-3.5 flex flex-wrap items-center justify-between gap-3"
                 >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-slate-300 shrink-0">
-                      <MonitorSmartphone className="w-5 h-5" />
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-11 h-11 rounded-lg bg-slate-800 border border-slate-700 flex flex-col items-center justify-center text-slate-200 shrink-0">
+                      <MonitorSmartphone className="w-4 h-4 text-blue-400" />
+                      <span className="text-[10px] font-mono-tabular font-semibold leading-tight mt-0.5">
+                        #{term.number}
+                      </span>
                     </div>
-                    <div className="min-w-0">
-                      <div className="font-semibold text-slate-100 truncate">
-                        {term.name}
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-semibold text-slate-100 truncate">
+                          {term.name}
+                        </span>
+                        <span className="text-xs font-mono-tabular text-blue-300 bg-blue-950/70 border border-blue-800/60 px-1.5 py-0.5 rounded shrink-0">
+                          Nº {term.number}
+                        </span>
                       </div>
                       <div className="text-xs text-slate-400 flex flex-wrap items-center gap-2">
-                        {terminalsFallbackNotice ? (
-                          <>
-                            <span className="font-mono-tabular">
-                              {term.peopleCount} acesso(s) recente(s)
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono-tabular">
-                              Ultimo registro{' '}
-                              {term.lastSyncAt > 0
-                                ? fmtDate(term.lastSyncAt)
-                                : 'Nunca'}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="font-mono-tabular">
-                              {term.peopleCount} pessoa(s) em cache
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono-tabular">
-                              Ultima sincronizacao{' '}
-                              {term.lastSyncAt > 0
-                                ? fmtDate(term.lastSyncAt)
-                                : 'Nunca'}
-                            </span>
-                          </>
-                        )}
+                        <span className="inline-flex items-center gap-1">
+                          <MapPin className="w-3 h-3 text-slate-500" />
+                          {term.location || 'Local nao informado'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          Lista:{' '}
+                          <strong className="text-slate-200 font-medium">
+                            {term.listName === 'Todas'
+                              ? 'Todas as pessoas'
+                              : term.listName}
+                          </strong>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-tabular">
+                          {term.source === 'logs'
+                            ? `${term.peopleCount} acesso(s)`
+                            : `${term.peopleCount} pessoa(s) em cache`}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-tabular">
+                          {term.lastSyncAt > 0
+                            ? `Atualizado ${fmtDate(term.lastSyncAt)}`
+                            : 'Aguardando sincronizacao'}
+                        </span>
                       </div>
                     </div>
                   </div>
-                  {!terminalsFallbackNotice && (
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() =>
-                        void deleteTerminalCloud(term.id)
-                          .then(() => loadTerminals())
-                          .catch((err: unknown) =>
-                            setTerminalsError(
-                              err instanceof Error
-                                ? err.message
-                                : 'Erro ao remover catraca.'
-                            )
-                          )
-                      }
-                      className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 text-red-400 hover:border-red-500 hover:bg-red-950/30 transition-colors"
+                      onClick={() => openEditTerminalModal(term)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:border-blue-500 hover:bg-slate-800 transition-colors"
                     >
-                      Remover
+                      <Pencil className="w-3.5 h-3.5" />
+                      Editar
                     </button>
-                  )}
+                    {term.source !== 'logs' && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTerminalTarget(term)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 text-red-400 hover:border-red-500 hover:bg-red-950/30 transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Excluir
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -1300,24 +1499,51 @@ export function PanelView({
             />
           </div>
 
-          <div className="space-y-1.5">
-            <label
-              htmlFor="new-person-card"
-              className="block text-xs text-slate-400"
-            >
-              Numero da carteirinha
-            </label>
-            <input
-              id="new-person-card"
-              type="text"
-              required
-              maxLength={60}
-              value={newCardNumber}
-              onChange={(e) => setNewCardNumber(e.target.value)}
-              placeholder="Ex: 10245"
-              className="w-full px-3.5 py-2.5 text-sm font-mono-tabular rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="new-person-card"
+                className="block text-xs text-slate-400"
+              >
+                Numero da carteirinha
+              </label>
+              <input
+                id="new-person-card"
+                type="text"
+                required
+                maxLength={60}
+                value={newCardNumber}
+                onChange={(e) => setNewCardNumber(e.target.value)}
+                placeholder="Ex: 10245"
+                className="w-full px-3.5 py-2.5 text-sm font-mono-tabular rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="new-person-list"
+                className="block text-xs text-slate-400"
+              >
+                Lista de cadastro
+              </label>
+              <input
+                id="new-person-list"
+                type="text"
+                list="person-lists-datalist"
+                maxLength={60}
+                value={newListName}
+                onChange={(e) => setNewListName(e.target.value)}
+                placeholder="Ex: Geral"
+                className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+              />
+            </div>
           </div>
+
+          <datalist id="person-lists-datalist">
+            {availableLists.map((l) => (
+              <option key={l} value={l} />
+            ))}
+          </datalist>
 
           <div className="space-y-2">
             <span className="block text-xs text-slate-400">
@@ -1396,6 +1622,20 @@ export function PanelView({
               value={editCard}
               onChange={(e) => setEditCard(e.target.value)}
               className="w-full px-3.5 py-2.5 text-sm font-mono-tabular rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="block text-xs text-slate-400">
+              Lista de cadastro
+            </label>
+            <input
+              type="text"
+              list="person-lists-datalist"
+              maxLength={60}
+              value={editListName}
+              onChange={(e) => setEditListName(e.target.value)}
+              placeholder="Geral"
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
             />
           </div>
           {editErr && <p className="text-sm text-red-400">{editErr}</p>}
@@ -1494,6 +1734,10 @@ export function PanelView({
                 (obrigatorio): numero unico usado no Primeiro Acesso
               </li>
               <li>
+                <strong className="text-slate-200">lista</strong> (opcional):
+                nome da lista de cadastro (padrao: Geral)
+              </li>
+              <li>
                 <strong className="text-slate-200">bloqueado</strong>{' '}
                 (opcional): <span className="font-mono-tabular">sim</span> ou{' '}
                 <span className="font-mono-tabular">nao</span>
@@ -1589,6 +1833,196 @@ export function PanelView({
                 : `Importar ${importRows.length > 0 ? `(${importRows.length})` : ''}`}
             </button>
           </div>
+        </div>
+      </Modal>
+
+      {/* Create / Edit Terminal Modal */}
+      <Modal
+        open={terminalModalOpen}
+        title={editingTerminalId ? 'Editar catraca' : 'Criar nova catraca'}
+        onClose={() => setTerminalModalOpen(false)}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleSaveTerminal} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="term-number"
+                className="block text-xs text-slate-400"
+              >
+                Numero
+              </label>
+              <input
+                id="term-number"
+                type="text"
+                required
+                maxLength={20}
+                value={termNumber}
+                onChange={(e) => setTermNumber(e.target.value)}
+                placeholder="01"
+                className="w-full px-3.5 py-2.5 text-sm font-mono-tabular rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div className="sm:col-span-2 space-y-1.5">
+              <label
+                htmlFor="term-name"
+                className="block text-xs text-slate-400"
+              >
+                Nome da catraca
+              </label>
+              <input
+                id="term-name"
+                type="text"
+                required
+                maxLength={80}
+                value={termName}
+                onChange={(e) => setTermName(e.target.value)}
+                placeholder="Ex: Catraca 01"
+                className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label
+              htmlFor="term-location"
+              className="block text-xs text-slate-400"
+            >
+              Local
+            </label>
+            <input
+              id="term-location"
+              type="text"
+              required
+              maxLength={80}
+              value={termLocation}
+              onChange={(e) => setTermLocation(e.target.value)}
+              placeholder="Ex: Recepcao Principal"
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label
+              htmlFor="term-list"
+              className="block text-xs text-slate-400"
+            >
+              Lista de cadastro que vai usar
+            </label>
+            <select
+              id="term-list"
+              value={termListName}
+              onChange={(e) => setTermListName(e.target.value)}
+              className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+            >
+              <option value="Todas">Todas as pessoas cadastradas</option>
+              {availableLists.map((listOpt) => (
+                <option key={listOpt} value={listOpt}>
+                  Lista: {listOpt}
+                </option>
+              ))}
+              <option value="__custom__">Outra lista (digitar nome)...</option>
+            </select>
+          </div>
+
+          {termListName === '__custom__' && (
+            <div className="space-y-1.5">
+              <label
+                htmlFor="term-custom-list"
+                className="block text-xs text-slate-400"
+              >
+                Nome da nova lista
+              </label>
+              <input
+                id="term-custom-list"
+                type="text"
+                required
+                maxLength={60}
+                value={termCustomList}
+                onChange={(e) => setTermCustomList(e.target.value)}
+                placeholder="Ex: Turma Manha"
+                className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+          )}
+
+          <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 space-y-1">
+            <div>
+              Numero de identificacao da catraca:{' '}
+              <strong className="font-mono-tabular text-blue-300">
+                {termNumber.trim() || '01'}
+              </strong>
+            </div>
+            <div>
+              E-mail de confirmacao na catraca:{' '}
+              <strong className="font-mono-tabular text-slate-100">
+                {KIOSK_CONFIRM_EMAIL}
+              </strong>
+            </div>
+          </div>
+
+          {termFormError && (
+            <p className="text-sm text-red-400">{termFormError}</p>
+          )}
+
+          <div className="flex justify-end gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => setTerminalModalOpen(false)}
+              className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              disabled={savingTerminal}
+              className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors disabled:opacity-60"
+            >
+              {savingTerminal
+                ? 'Salvando...'
+                : editingTerminalId
+                  ? 'Salvar alteracoes'
+                  : 'Criar catraca'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Delete Terminal Confirmation Popup */}
+      <Modal
+        open={deleteTerminalTarget !== null}
+        title={`Excluir ${deleteTerminalTarget?.name || 'catraca'}?`}
+        onClose={() => setDeleteTerminalTarget(null)}
+        maxWidth="max-w-sm"
+      >
+        <p className="text-sm text-slate-300 mb-4">
+          Tem certeza que deseja excluir a catraca{' '}
+          <strong className="text-slate-100">
+            Nº {deleteTerminalTarget?.number} — {deleteTerminalTarget?.name}
+          </strong>
+          {deleteTerminalTarget?.location
+            ? ` (${deleteTerminalTarget.location})`
+            : ''}
+          ?
+        </p>
+        <div className="flex justify-end gap-2.5">
+          <button
+            type="button"
+            disabled={deletingTerminal}
+            onClick={() => setDeleteTerminalTarget(null)}
+            className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors"
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            disabled={deletingTerminal}
+            onClick={() => void handleConfirmDeleteTerminal()}
+            className="px-4 py-2 text-sm font-medium rounded-lg bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-60"
+          >
+            {deletingTerminal ? 'Excluindo...' : 'Excluir'}
+          </button>
         </div>
       </Modal>
     </div>

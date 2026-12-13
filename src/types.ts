@@ -3,6 +3,7 @@ export type AccessEventType = 'LIBERADO' | 'BLOQUEADO';
 export interface StoredPerson {
   name: string;
   cardNumber: string;
+  listName?: string;
   embedding: number[];
   photoDataUrl?: string;
   blocked: boolean;
@@ -31,9 +32,13 @@ export interface CloudLogEntry extends LocalLogEntry {
 
 export interface TerminalInfo {
   id: string;
+  number: string;
   name: string;
+  location: string;
+  listName: string;
   lastSyncAt: number;
   peopleCount: number;
+  source?: 'terminals' | 'people_cfg' | 'logs';
 }
 
 export type StatusTone = 'neutral' | 'green' | 'red' | 'blue';

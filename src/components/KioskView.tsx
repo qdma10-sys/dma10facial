@@ -144,9 +144,23 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
   const [renameError, setRenameError] = useState('');
   const [newPinInput, setNewPinInput] = useState('');
   const [newPinError, setNewPinError] = useState('');
+  const [tabletNumber, setTabletNumber] = useState(() =>
+    faceStore.tabletNumber()
+  );
+  const [tabletNumberInput, setTabletNumberInput] = useState(() =>
+    faceStore.tabletNumber()
+  );
   const [tabletName, setTabletName] = useState(() => faceStore.tabletName());
+  const [tabletLocation, setTabletLocation] = useState(() =>
+    faceStore.tabletLocation()
+  );
+  const [tabletListName, setTabletListName] = useState(() =>
+    faceStore.tabletListName()
+  );
   const [tabletInput, setTabletInput] = useState(() => faceStore.tabletName());
-  const [connectEmail, setConnectEmail] = useState('dma10facial@gmail.com');
+  const [connectEmail, setConnectEmail] = useState(
+    'catraca@dma10facial.com.br'
+  );
   const [connectPassword, setConnectPassword] = useState('');
   const [connectError, setConnectError] = useState('');
   const [peopleList, setPeopleList] = useState<string[]>(() => faceStore.names());
@@ -206,7 +220,10 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
 
   const refreshSyncStats = useCallback(() => {
     setPeopleList(faceStore.names());
+    setTabletNumber(faceStore.tabletNumber());
     setTabletName(faceStore.tabletName());
+    setTabletLocation(faceStore.tabletLocation());
+    setTabletListName(faceStore.tabletListName());
     setLastSyncAt(faceStore.lastSyncAt());
     setPendingCount(
       faceStore.pendingUploads().length + accessLog.unsynced().length
@@ -244,9 +261,11 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
           currentUser,
           faceStore.tabletId(),
           faceStore.tabletName(),
-          fullSync
+          fullSync,
+          faceStore.tabletNumber()
         );
         refreshSyncStats();
+        setTabletInput(summary.terminalName);
         if (
           faceStore.allWithEmbeddings().length > 0 &&
           (lastStatusRef.current.text === 'Nenhuma pessoa cadastrada' ||
@@ -1098,7 +1117,13 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
   const handleSaveTabletAndConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     setConnectError('');
-    faceStore.setTabletName(tabletInput);
+    const cleanNum = tabletNumberInput.trim() || '01';
+    faceStore.setTabletNumber(cleanNum);
+    if (tabletInput.trim()) {
+      faceStore.setTabletName(tabletInput.trim());
+    } else {
+      faceStore.setTabletName(`Catraca ${cleanNum}`);
+    }
     refreshSyncStats();
     if (!user) {
       if (!connectEmail.trim() || !connectPassword) {
@@ -1114,15 +1139,18 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
         setConnectError(formatAuthError(err));
       }
     } else {
-      showToast('Identificacao da catraca salva');
+      showToast('Configuracao da catraca salva');
       setModalView('menu');
-      void handleSyncNow(false);
+      void handleSyncNow(true);
     }
   };
 
   const handleConnectGoogle = async () => {
     setConnectError('');
-    faceStore.setTabletName(tabletInput);
+    faceStore.setTabletNumber(tabletNumberInput.trim() || '01');
+    if (tabletInput.trim()) {
+      faceStore.setTabletName(tabletInput.trim());
+    }
     refreshSyncStats();
     try {
       await signInWithPopup(auth, googleProvider);
@@ -1262,7 +1290,8 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
         ) : (
           ((status.tone === 'red' &&
             status.text.startsWith('Nao reconhecido')) ||
-            status.text === 'Nenhuma biometria cadastrada') && (
+            status.text === 'Nenhuma biometria cadastrada' ||
+            status.text === 'Nenhuma pessoa cadastrada') && (
             <button
               type="button"
               onClick={openFirstAccess}
@@ -1284,48 +1313,27 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
 
       {/* Bottom-Left Discreet Terminal Label */}
       <div className="absolute bottom-4 left-4 z-20 px-2.5 py-1 rounded-md bg-slate-950/65 border border-slate-800/80 backdrop-blur-sm text-[11px] font-medium text-slate-300/90">
-        {tabletName}
+        Nº {tabletNumber} · {tabletName}
         {pendingCount > 0 ? ` · ${pendingCount} pendente(s)` : ''}
       </div>
 
-      {/* Bottom-Right Compact Controls */}
+      {/* Bottom-Right Compact Controls (only Camera flip + Administrar) */}
       <div className="absolute bottom-4 right-4 z-20 flex flex-wrap items-center justify-end gap-1.5">
         {cameraActive && (
-          <>
-            <button
-              type="button"
-              disabled={!modelsReady}
-              onClick={() => fileInputRef.current?.click()}
-              title="Testar com foto"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950/75 hover:bg-slate-900 text-slate-200 border border-slate-700/80 backdrop-blur-md text-xs font-medium transition-colors disabled:opacity-50"
-            >
-              <ImagePlus className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Foto</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setFacingMode((prev) =>
-                  prev === 'user' ? 'environment' : 'user'
-                )
-              }
-              title="Alternar camera"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950/75 hover:bg-slate-900 text-slate-200 border border-slate-700/80 backdrop-blur-md text-xs font-medium transition-colors"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Camera</span>
-            </button>
-          </>
+          <button
+            type="button"
+            onClick={() =>
+              setFacingMode((prev) =>
+                prev === 'user' ? 'environment' : 'user'
+              )
+            }
+            title="Alternar camera"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950/75 hover:bg-slate-900 text-slate-200 border border-slate-700/80 backdrop-blur-md text-xs font-medium transition-colors"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Camera</span>
+          </button>
         )}
-
-        <button
-          type="button"
-          onClick={openFirstAccess}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600/90 hover:bg-blue-500 text-white border border-blue-400/40 backdrop-blur-md text-xs font-semibold shadow-md transition-colors"
-        >
-          <UserPlus className="w-3.5 h-3.5" />
-          Primeiro Acesso
-        </button>
 
         <button
           type="button"
@@ -1466,14 +1474,17 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
             <button
               type="button"
               onClick={() => {
+                setTabletNumberInput(faceStore.tabletNumber());
                 setTabletInput(faceStore.tabletName());
                 setConnectError('');
                 setModalView('connect');
               }}
               className="w-full text-left px-4 py-3 text-sm font-medium text-slate-100 hover:bg-slate-800/80 transition-colors flex items-center justify-between"
             >
-              <span>Nome da catraca e nuvem</span>
-              <span className="text-xs text-slate-400">{tabletName}</span>
+              <span>Numero da catraca e nuvem</span>
+              <span className="text-xs text-slate-400">
+                Nº {tabletNumber} · {tabletName}
+              </span>
             </button>
             <button
               type="button"
@@ -1832,35 +1843,64 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
       {/* Modal 9: Terminal Identification & Cloud Connection */}
       <Modal
         open={modalView === 'connect'}
-        title="Nome da catraca e nuvem"
+        title="Numero da catraca e nuvem"
         onClose={() => setModalView('menu')}
         maxWidth="max-w-sm"
       >
         <form onSubmit={handleSaveTabletAndConnect} className="space-y-4">
-          <div className="space-y-1.5">
-            <label
-              htmlFor="tablet-name"
-              className="block text-sm text-slate-300 font-medium"
-            >
-              Nome ou numero desta catraca
-            </label>
-            <input
-              id="tablet-name"
-              type="text"
-              maxLength={80}
-              value={tabletInput}
-              onChange={(e) => setTabletInput(e.target.value)}
-              placeholder="Ex: Catraca 01 - Recepcao"
-              className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
-            />
+          <div className="grid grid-cols-3 gap-2.5">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="tablet-number"
+                className="block text-xs text-slate-300 font-medium"
+              >
+                Numero
+              </label>
+              <input
+                id="tablet-number"
+                type="text"
+                maxLength={20}
+                value={tabletNumberInput}
+                onChange={(e) => setTabletNumberInput(e.target.value)}
+                placeholder="01"
+                className="w-full px-3 py-2 text-sm font-mono-tabular rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div className="col-span-2 space-y-1.5">
+              <label
+                htmlFor="tablet-name"
+                className="block text-xs text-slate-300 font-medium"
+              >
+                Nome da catraca
+              </label>
+              <input
+                id="tablet-name"
+                type="text"
+                maxLength={80}
+                value={tabletInput}
+                onChange={(e) => setTabletInput(e.target.value)}
+                placeholder="Ex: Catraca 01"
+                className="w-full px-3 py-2 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
+              />
+            </div>
           </div>
 
           {user ? (
-            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 space-y-2">
+            <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 space-y-1.5">
               <p className="font-medium text-emerald-400">
                 Conectado ao Firebase
               </p>
               <p className="truncate text-slate-400">{user.email}</p>
+              <p className="text-slate-300">
+                Local: {tabletLocation || 'Definido no painel Admin'}
+              </p>
+              <p className="text-slate-300">
+                Lista:{' '}
+                {tabletListName === 'Todas'
+                  ? 'Todas as pessoas'
+                  : tabletListName}
+              </p>
               <button
                 type="button"
                 disabled={syncing}
@@ -1880,14 +1920,14 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
                   htmlFor="connect-email"
                   className="block text-xs text-slate-400"
                 >
-                  E-mail da conta
+                  E-mail da catraca
                 </label>
                 <input
                   id="connect-email"
                   type="email"
                   value={connectEmail}
                   onChange={(e) => setConnectEmail(e.target.value)}
-                  placeholder="dma10facial@gmail.com"
+                  placeholder="catraca@dma10facial.com.br"
                   className="w-full px-3.5 py-2 text-sm rounded-lg bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-blue-500"
                 />
               </div>
@@ -1942,7 +1982,7 @@ export function KioskView({ user, fullscreen = false }: KioskViewProps) {
               type="submit"
               className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors"
             >
-              {user ? 'Salvar nome' : 'Conectar'}
+              {user ? 'Salvar numero' : 'Conectar'}
             </button>
           </div>
         </form>
